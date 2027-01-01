@@ -17,6 +17,8 @@ const (
 	SevLow      = "low"
 	SevClean    = "clean"
 	SevInfo     = "info"
+
+	CurrentEngineVer = 2
 )
 
 func severityRank(sev string) int {
@@ -212,6 +214,7 @@ type AuditSummary struct {
 	Acknowledged   bool     `json:"acknowledged,omitempty"`
 	AckBy          string   `json:"ack_by,omitempty"`
 	AckAt          string   `json:"ack_at,omitempty"`
+	EngineVer      int      `json:"engine_ver,omitempty"`
 	ScannedAt      string   `json:"scanned_at"`
 }
 

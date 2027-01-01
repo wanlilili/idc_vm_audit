@@ -14,6 +14,7 @@ func BuildGuestProbeScript() string {
 	preload := ldPreloadPath()
 	suspectRe := probeSuspectRegex()
 	script := fmt.Sprintf(`LC_ALL=C
+SELF_PID=$$
 echo "===SEC:META==="
 uname -srm 2>/dev/null
 cat /proc/uptime 2>/dev/null
@@ -34,12 +35,12 @@ echo "DETECT_VIRT=$(systemd-detect-virt 2>/dev/null || echo unknown)"
 echo "===SEC:MODS==="
 grep -E '^(kvm|kvm_intel|kvm_amd|vboxdrv|vboxnetflt|vmmon|xen|vfio|vhost_net|vhost_vsock)([[:space:]]|$)' /proc/modules 2>/dev/null | head -n 30
 echo "===SEC:PANELS==="
-for p in /etc/pve /usr/local/virtualizor /usr/local/solusvm /opt/virtfusion /home/nokvm /root/oneclickvirt /etc/oneclickvirt /etc/pterodactyl /var/lib/pterodactyl; do
+for p in /etc/pve /usr/local/virtualizor /usr/local/solusvm /opt/virtfusion /home/nokvm /root/oneclickvirt /etc/oneclickvirt; do
   [ -e "$p" ] && echo "PANEL=$p"
 done
 for d in /var/lib/lxc /var/lib/incus/containers /var/snap/lxd/common/lxd/containers /var/lib/lxd/containers /var/lib/libvirt/images; do
   if [ -d "$d" ]; then
-    c=$(ls -1A "$d" 2>/dev/null | wc -l)
+    c=$(ls -1 "$d" 2>/dev/null | grep -v '^lost+found$' | wc -l)
     echo "ROOTFS=$d:$c"
   fi
 done
@@ -65,22 +66,26 @@ fi
 [ -d /var/lib/containers/storage/overlay-containers ] && echo "CLIDIR=podman:$(ls -1A /var/lib/containers/storage/overlay-containers 2>/dev/null | wc -l)"
 [ -d /var/lib/containerd/io.containerd.runtime.v2.task ] && echo "CLIDIR=containerd:$(ls -1A /var/lib/containerd/io.containerd.runtime.v2.task 2>/dev/null | wc -l)"
 echo "===SEC:PROCS==="
-ps_out=$(ps -eo pid,pcpu,pmem,comm,args --sort=-pcpu 2>/dev/null || ps -eo pid,pcpu,pmem,comm,args 2>/dev/null)
+ps_out=$(ps -eo pid,ppid,pcpu,pmem,comm,args --sort=-pcpu 2>/dev/null || ps -eo pid,ppid,pcpu,pmem,comm,args 2>/dev/null)
 if [ -n "$ps_out" ]; then
-  printf '%%s\n' "$ps_out" | sed '1d' | head -n 35 | cut -c1-240
+  printf '%%s\n' "$ps_out" | awk -v sp="$SELF_PID" 'NR>1 && $1!=sp && $2!=sp && index($0,"===SEC:")==0 && index($0,"LDPRELOAD=")==0 { pid=$1; pcpu=$3; pmem=$4; comm=$5; $1=""; $2=""; $3=""; $4=""; $5=""; sub(/^[[:space:]]+/, ""); print pid, pcpu, pmem, comm, $0 }' | head -n 35 | cut -c1-240
 else
   for p in /proc/[0-9]*; do
     pid=${p#/proc/}
+    [ "$pid" = "$SELF_PID" ] && continue
     comm=$(cat "$p/comm" 2>/dev/null) || continue
-    args=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline" | cut -c1-180)
+    args=$(tr '\0\r\n' '   ' 2>/dev/null < "$p/cmdline" | cut -c1-180)
+    case "$args" in *"===SEC:"*|*"LDPRELOAD="*) continue ;; esac
     echo "$pid 0.0 0.0 $comm $args"
   done | head -n 40
 fi
 echo "---SUSPECT---"
 for p in /proc/[0-9]*; do
   pid=${p#/proc/}
-  args=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline" | cut -c1-260)
+  [ "$pid" = "$SELF_PID" ] && continue
+  args=$(tr '\0\r\n' '   ' 2>/dev/null < "$p/cmdline" | cut -c1-260)
   [ -n "$args" ] || continue
+  case "$args" in *"===SEC:"*|*"LDPRELOAD="*) continue ;; esac
   printf '%%s\n' "$args" | grep -iqE '%s' && echo "$pid $args"
 done | head -n 30
 echo "===SEC:NETDEV==="
@@ -101,7 +106,7 @@ cat /proc/net/sockstat 2>/dev/null | head -n 10
 echo "CONNTRACK=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)"
 echo "SYNSENT=$(awk 'NR>1 && $4=="02"{c++} END{print c+0}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)"
 awk 'NR>1 && $4=="01"{split($3,a,":"); p=toupper(a[2]); if(p=="0D05"||p=="115C"||p=="15B3"||p=="1E61"||p=="386C"||p=="3861") print "STRATUM=" $3}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -n 20
-awk 'NR>1 && $4=="0A"{split($2,a,":"); p=toupper(a[2]); if(p=="1F46"||p=="0FD2"||p=="0FD3"||p=="0FD4"||p=="0FD5"||p=="2058") print "PANELPORT=" p}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u | head -n 20
+awk 'NR>1 && $4=="0A"{split($2,a,":"); p=toupper(a[2]); if(p=="1F46"||p=="0FD2"||p=="0FD3"||p=="0FD4"||p=="0FD5"||p=="0FF2"||p=="0FF3"||p=="0FF4"||p=="0FF5") print "PANELPORT=" p}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u | head -n 20
 echo "===SEC:END==="`, preload, preload, suspectRe)
 	return strings.ReplaceAll(script, "\r\n", "\n")
 }
@@ -250,18 +255,25 @@ func ParseGuestProbe(stdout string) (*GuestProbeSnapshot, error) {
 		if t == "" {
 			continue
 		}
+		if isProbeSelfArtifact(t) {
+			continue
+		}
 		if t == "---SUSPECT---" {
 			inSuspect = true
 			continue
 		}
 		if inSuspect {
+			sp := strings.IndexByte(t, ' ')
+			if sp <= 0 || !isAllDigits(t[:sp]) {
+				continue
+			}
 			if len(snap.SuspectProcs) < 30 {
 				snap.SuspectProcs = append(snap.SuspectProcs, clipRunes(t, 220))
 			}
 			continue
 		}
 		fs := strings.Fields(t)
-		if len(fs) < 4 {
+		if len(fs) < 4 || !isAllDigits(fs[0]) {
 			continue
 		}
 		cpu, _ := strconv.ParseFloat(fs[1], 64)
@@ -420,6 +432,15 @@ func FormatProbeSummary(rep *AuditReport) string {
 		}
 	}
 	return clipRunes(b.String(), 8000)
+}
+
+func isProbeSelfArtifact(s string) bool {
+	return strings.Contains(s, "===SEC:") ||
+		strings.Contains(s, "LDPRELOAD=") ||
+		strings.Contains(s, "SELF_PID=") ||
+		strings.Contains(s, "CHILD_NS_COUNT=") ||
+		strings.Contains(s, "PANELPORT=") ||
+		(strings.Contains(s, "sh -c") && strings.HasSuffix(strings.TrimSpace(s), "-c LC_ALL=C"))
 }
 
 func clipRunes(s string, max int) string {

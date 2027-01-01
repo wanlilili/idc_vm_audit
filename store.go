@@ -13,8 +13,10 @@ const (
 	prefixWhitelist   = "wl:"
 	prefixCooldown    = "cooldown:alert:"
 	prefixJobState    = "job_state:"
-	keyFleetStats     = "stats:latest"
-	keyRecentIncidents = "incidents:recent"
+	keyFleetStats        = "stats:latest"
+	keyRecentIncidents   = "incidents:recent"
+	keySchemaVersion     = "meta:schema_version"
+	schemaVersionCurrent = "1.0.2"
 
 	maxRecentIncidents = 60
 	maxReportBytes     = 48 << 10
@@ -81,6 +83,7 @@ func SaveReport(rep *AuditReport) error {
 	if rep == nil || rep.ServiceID == "" {
 		return nil
 	}
+	rep.EngineVer = CurrentEngineVer
 	// Preserve existing acknowledgement when risk did not escalate.
 	var prev AuditSummary
 	if ok, _ := kvGetJSON(prefixSummary+rep.ServiceID, &prev); ok {
@@ -305,4 +308,66 @@ func SetAlertCooldown(serviceID, severity string, hours int) {
 		hours = 12
 	}
 	_ = host.KVSetTTL(prefixCooldown+serviceID, severity, hours*3600)
+}
+
+// ClearAllAlertCooldowns deletes all cooldown:alert:* entries.
+func ClearAllAlertCooldowns() error {
+	keys, err := kvListAllKeys(prefixCooldown)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		_ = host.KVDelete(k)
+	}
+	return nil
+}
+
+// PurgeCachedReportsAndCooldowns deletes all cached summaries, reports, alert
+// cooldowns, stats, and recent incidents while preserving whitelists (wl:*).
+func PurgeCachedReportsAndCooldowns() (int, error) {
+	purged := 0
+	for _, pfx := range []string{prefixSummary, prefixReport, prefixCooldown} {
+		keys, err := kvListAllKeys(pfx)
+		if err != nil {
+			return purged, err
+		}
+		for _, k := range keys {
+			if err := host.KVDelete(k); err == nil && pfx == prefixSummary {
+				purged++
+			}
+		}
+	}
+	_ = SaveFleetStats(FleetStats{})
+	_ = ClearIncidents()
+	return purged, nil
+}
+
+// EnsureV102Migration runs once after upgrading from <= v1.0.1 to purge stale
+// false-positive cached reports and alert cooldowns while preserving whitelists.
+func EnsureV102Migration() (int, error) {
+	if v, ok, err := host.KVGet(keySchemaVersion); err == nil && ok && v == schemaVersionCurrent {
+		return 0, nil
+	}
+	sums, err := LoadAllSummaries()
+	if err != nil {
+		return 0, err
+	}
+	purged := 0
+	for _, sm := range sums {
+		if sm.EngineVer < CurrentEngineVer {
+			_ = host.KVDelete(prefixSummary + sm.ServiceID)
+			_ = host.KVDelete(prefixReport + sm.ServiceID)
+			_ = host.KVDelete(prefixCooldown + sm.ServiceID)
+			purged++
+		}
+	}
+	if purged > 0 {
+		_ = ClearAllAlertCooldowns()
+		_ = SaveFleetStats(FleetStats{})
+		_ = ClearIncidents()
+	}
+	if err := host.KVSetTTL(keySchemaVersion, schemaVersionCurrent, 0); err != nil {
+		return purged, err
+	}
+	return purged, nil
 }

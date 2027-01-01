@@ -194,16 +194,29 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 		if cfg.AlertChannel == "off" {
 			return &sdk.Response{UserError: "当前告警推送通道已设为「关闭」，请先在插件配置中选择 ops 或 admin"}
 		}
-		_, err := host.NotifyStaffAlert(cfg.AlertChannel,
-			"[VM安全审计] 测试告警推送",
-			fmt.Sprintf("来自管理员 %s 的连通性测试，当前告警阈值：%s，冷却：%d 小时。",
-				actorLabel, cfg.AlertMinLevel, cfg.AlertCooldownHours),
-			"VM安全审计")
+		title, body := FormatTestStaffAlert(actorLabel, cfg)
+		_, err := host.NotifyStaffAlert(cfg.AlertChannel, title, body, staffAlertTopicTitle)
 		if err != nil {
 			return &sdk.Response{UserError: "告警测试失败：" + err.Error(), Error: err.Error()}
 		}
 		notice = &sdk.Notice{Tone: "success", Text: "测试告警已推送到通道：" + cfg.AlertChannel}
 		audit = "vm_audit test_alert channel=" + cfg.AlertChannel
+
+	case "reset_cache":
+		purged, err := PurgeCachedReportsAndCooldowns()
+		if err != nil {
+			return &sdk.Response{UserError: "清理缓存报告失败：" + err.Error(), Error: err.Error()}
+		}
+		jobID, reused, qerr := EnqueueFleetScan("all", actorLabel)
+		if qerr != nil {
+			return &sdk.Response{UserError: fmt.Sprintf("已清理 %d 条缓存报告，但启动重扫失败：%s", purged, qerr.Error()), Error: qerr.Error()}
+		}
+		if reused {
+			notice = &sdk.Notice{Tone: "info", Text: fmt.Sprintf("已清理 %d 条缓存报告与冷却记录，已有巡检任务在运行：%s", purged, jobID)}
+		} else {
+			notice = &sdk.Notice{Tone: "success", Text: fmt.Sprintf("已清理 %d 条缓存报告与冷却记录（保留白名单），并已启动全量重扫", purged)}
+		}
+		audit = fmt.Sprintf("vm_audit reset_cache purged=%d job=%s", purged, jobID)
 
 	case "clear_incidents":
 		_ = ClearIncidents()
@@ -823,6 +836,13 @@ func buildWhitelistsTabBlocks(whitelists []WhitelistEntry, cfg Settings, stats F
 							{Key: "reason", Label: "豁免原因", Type: "textarea", Required: true, Placeholder: "例如：已签合同允许跑 K8s / 嵌套测试环境"},
 						},
 					},
+				},
+				{
+					Label:   "清理缓存报告并全量重扫",
+					Action:  "reset_cache",
+					Values:  map[string]string{"tab": "whitelists"},
+					Style:   "secondary",
+					Confirm: "确认清空当前缓存的审计报告与告警冷却记录并立即重新全量巡检？（白名单豁免配置将完整保留）",
 				},
 			},
 		},

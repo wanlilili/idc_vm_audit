@@ -8,8 +8,8 @@
    - `plugin.json` 仅申报 `admin_page`、`admin_service_panel` 与 `scope=admin` 的 JSON API；**不申报**任何客户面板/客户页/Webhook。
    - 插件入口顶层实施纵深防御：遇到 `actor.type == "customer"` 或客户表面请求直接返回 `Hidden: true, Error: "admin-only plugin"`。
 2. **五大风控维度（交叉印证，降低误报）**
-   - **二次虚拟化与切分售卖 (`nested_virt`)**：检测活跃 `qemu-system-*` / `firecracker` / `vboxheadless`、`PVE / Virtualizor / SolusVM / VirtFusion / NoKVM / OneClickVirt / Pterodactyl` 面板与端口、`LXC/LXD/Incus` 客机目录、非根 PID 命名空间内运行 `systemd/init/sshd/dropbear` 的多租户容器特征以及批量 `DNAT` / SSH 端口转发。
-     - **零误报设计**：少量普通 Docker 应用容器（无子命名空间 `init/sshd`、无批量 `:22` DNAT、未达阈值）仅记录 `info` 提示，**风险评分为 0**。
+   - **二次虚拟化与切分售卖 (`nested_virt`)**：检测活跃 `qemu-system-*` / `firecracker` / `vboxheadless`、`libvirtd` / `virtqemud` 守护进程、`PVE / Virtualizor / SolusVM / VirtFusion / NoKVM / OneClickVirt` 面板与 `LXC/LXD/Incus` 客机目录、非根 PID 命名空间内运行 `systemd/init/sshd/dropbear` 的多租户容器特征以及批量 `DNAT` / SSH 端口转发（面板端口仅作佐证不单独告警，探针采用四层防自匹配保护）。
+     - **零误报设计**：少量普通 Docker 应用容器（无子命名空间 `init/sshd`、无批量 `:22` DNAT、未达阈值）及宿主机 `cpu: host` 透传但未运行嵌套虚拟化进程的 `/dev/kvm` 仅记录 `info` 提示，**风险评分为 0**。
    - **恶意挖矿 (`crypto_mining`)**：匹配 `xmrig`、`cpuminer`、`nbminer`、`kdevtmpfsi`、`kinsing`、`stratum+tcp` 等进程/参数，及矿池常用端口外连（3333/4444/5555/7777/14444/14433）。
    - **发包扫描与网络滥用 (`network_abuse`)**：检测 `masscan`/`zmap`/`zgrab`/`hping3`/`hydra`/`rustscan`、高 `SYN_SENT`/高 `conntrack` 以及可选的 BT/PT 客户端（`qbittorrent-nox`、`transmission-daemon`、`deluged`、`rtorrent`、`aria2c`）。
    - **持续资源异常 (`resource_abuse`)**：基于 PVE RRD 最近 1 小时均值/峰值/高占比判定持续 CPU、出向带宽（同时参考套餐带宽 85%）与磁盘 IO 过载，短时业务尖峰不误报。

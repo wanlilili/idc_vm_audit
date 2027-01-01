@@ -115,6 +115,106 @@ func ScanSingleService(svc *sdk.Service, osMap map[string]string, cfg Settings, 
 	return report, alertSent, nil
 }
 
+const (
+	tgLineBreak          = " \u2028"
+	tgSectionBreak       = " \u2028\u2028"
+	staffAlertTopicTitle = "🛡️ VM安全审计"
+)
+
+func severityEmoji(sev string) string {
+	switch sev {
+	case SevCritical:
+		return "🔴"
+	case SevHigh:
+		return "🟠"
+	case SevMedium:
+		return "🟡"
+	case SevLow:
+		return "🔵"
+	default:
+		return "🟢"
+	}
+}
+
+func triggerLabelZH(trigger string) string {
+	switch {
+	case trigger == "fleet:all":
+		return "全量巡检"
+	case trigger == "fleet:risky":
+		return "高危复检"
+	case trigger == "job:single_scan":
+		return "自动首检"
+	case trigger == "manual":
+		return "手动单扫"
+	case strings.HasPrefix(trigger, "staff:"):
+		return "管理员手动"
+	case strings.HasPrefix(trigger, "api:"):
+		return "API 触发"
+	case strings.HasPrefix(trigger, "upgrade:"):
+		return "升级重扫"
+	default:
+		return firstNonEmpty(trigger, "定时巡检")
+	}
+}
+
+// FormatStaffAlert builds a Telegram-safe title and body using U+2028 line
+// separators so multi-line formatting survives host plainText (<0x20) stripping.
+func FormatStaffAlert(rep *AuditReport, trigger string) (string, string) {
+	title := clipRunes(fmt.Sprintf("%s VM安全审计｜%s (%d分)｜%s",
+		severityEmoji(rep.Severity), severityLabelZH(rep.Severity), rep.RiskScore, rep.Hostname), 180)
+
+	var sections []string
+	var meta []string
+	meta = append(meta, fmt.Sprintf("🖥 实例：%s（VMID %d · %s）", rep.Hostname, rep.VMID, firstNonEmpty(rep.NodeName, "-")))
+	meta = append(meta, fmt.Sprintf("🌐 地址：%s｜套餐：%s", firstNonEmpty(rep.IPv4, "-"), firstNonEmpty(rep.PlanName, "-")))
+	meta = append(meta, fmt.Sprintf("👤 客户：%s", firstNonEmpty(rep.UserEmail, "-")))
+	meta = append(meta, fmt.Sprintf("🛡 评估：%d 分（%s）· QGA %s · %s",
+		rep.RiskScore, severityLabelZH(rep.Severity), qgaStatusLabel(rep.QGAStatus), triggerLabelZH(trigger)))
+	if rep.RRD.Samples > 0 {
+		meta = append(meta, fmt.Sprintf("📊 1h指标：CPU %.1f%% (峰值 %.1f%%) · 出向 %.1f Mbps · IO %.1f MB/s",
+			rep.RRD.AvgCPUPct, rep.RRD.MaxCPUPct, rep.RRD.AvgNetOutMbps, rep.RRD.AvgDiskIOMbps))
+	}
+	sections = append(sections, strings.Join(meta, tgLineBreak))
+
+	var rules []string
+	cnt := 0
+	for _, f := range rep.Findings {
+		if f.Score <= 0 || f.Exempted {
+			continue
+		}
+		if cnt < 5 {
+			rules = append(rules, fmt.Sprintf("▸ [%s +%d] %s", severityLabelZH(f.Severity), f.Score, f.Title))
+			if ev := strings.TrimSpace(clipRunes(f.Evidence, 140)); ev != "" {
+				rules = append(rules, "   └ "+ev)
+			}
+		}
+		cnt++
+	}
+	if cnt > 0 {
+		header := fmt.Sprintf("⚠️ 命中规则（%d 项）", cnt)
+		if cnt > 5 {
+			header = fmt.Sprintf("⚠️ 命中规则（展示前 5 / 共 %d 项）", cnt)
+		}
+		sections = append(sections, header+tgLineBreak+strings.Join(rules, tgLineBreak))
+	}
+
+	sections = append(sections, "💡 请点击下方按钮或登录后台「插件 → VM 安全审计」复核处置。")
+	body := clipRunes(strings.Join(sections, tgSectionBreak), 3400)
+	return title, body
+}
+
+// FormatTestStaffAlert renders a connectivity test message with the same layout.
+func FormatTestStaffAlert(actorLabel string, cfg Settings) (string, string) {
+	title := "🟢 VM安全审计｜连通性测试"
+	lines := []string{
+		fmt.Sprintf("👤 操作人：%s", firstNonEmpty(actorLabel, "admin")),
+		fmt.Sprintf("📡 推送通道：%s", cfg.AlertChannel),
+		fmt.Sprintf("🎯 告警阈值：%s｜冷却：%d 小时", severityLabelZH(cfg.AlertMinLevel), cfg.AlertCooldownHours),
+		"💡 当前告警通道工作正常（v1.0.2 多行排版已启用）。",
+	}
+	return title, strings.Join(lines, tgLineBreak)
+}
+
 func maybeEmitRiskAlert(rep *AuditReport, cfg Settings, trigger string) bool {
 	if rep == nil || cfg.AlertChannel == "off" || rep.Acknowledged {
 		return false
@@ -126,30 +226,8 @@ func maybeEmitRiskAlert(rep *AuditReport, cfg Settings, trigger string) bool {
 		return false
 	}
 
-	title := fmt.Sprintf("[VM安全审计·%s] %s (%s)", severityLabelZH(rep.Severity), rep.Hostname, rep.NodeName)
-	var b strings.Builder
-	fmt.Fprintf(&b, "实例：%s (VMID=%d, IP=%s)\n", rep.Hostname, rep.VMID, firstNonEmpty(rep.IPv4, "-"))
-	fmt.Fprintf(&b, "客户：%s | 套餐：%s\n", firstNonEmpty(rep.UserEmail, "-"), firstNonEmpty(rep.PlanName, "-"))
-	fmt.Fprintf(&b, "风险评分：%d (%s) | QGA：%s | 触发源：%s\n", rep.RiskScore, severityLabelZH(rep.Severity), rep.QGAStatus, trigger)
-	if rep.RRD.Samples > 0 {
-		fmt.Fprintf(&b, "1h RRD：CPU=%.1f%%(峰值%.1f%%) | 出向=%.1fMbps | 磁盘IO=%.1fMB/s\n",
-			rep.RRD.AvgCPUPct, rep.RRD.MaxCPUPct, rep.RRD.AvgNetOutMbps, rep.RRD.AvgDiskIOMbps)
-	}
-	b.WriteString("命中规则：\n")
-	cnt := 0
-	for _, f := range rep.Findings {
-		if f.Score <= 0 || f.Exempted {
-			continue
-		}
-		fmt.Fprintf(&b, "- [%s] %s：%s\n", severityLabelZH(f.Severity), f.Title, clipRunes(f.Evidence, 140))
-		cnt++
-		if cnt >= 5 {
-			break
-		}
-	}
-	fmt.Fprintf(&b, "\n请登录后台「插件 → VM 安全审计」或服务器详情页处置。")
-
-	_, err := host.NotifyStaffAlert(cfg.AlertChannel, title, b.String(), "VM安全审计")
+	title, body := FormatStaffAlert(rep, trigger)
+	_, err := host.NotifyStaffAlert(cfg.AlertChannel, title, body, staffAlertTopicTitle)
 	inc := IncidentRecord{
 		Time:      host.Now().UTC().Format("2006-01-02T15:04:05Z"),
 		Kind:      "alert",

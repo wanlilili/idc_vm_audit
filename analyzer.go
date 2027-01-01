@@ -174,6 +174,7 @@ func AnalyzeService(
 			AvgCPUPct:     round1(rrd.AvgCPUPct),
 			AvgNetOutMbps: round1(rrd.AvgNetOutMbps),
 			AvgDiskIOMbps: round1(rrd.AvgDiskIOMbps),
+			EngineVer:     CurrentEngineVer,
 			ScannedAt:     now.UTC().Format(time.RFC3339),
 		},
 		OSFamily:      osFamily,
@@ -236,16 +237,10 @@ func AnalyzeService(
 				"命中进程: "+strings.Join(matched, ", "))
 		}
 
-		// Panels & guest rootfs
+		// Panels & guest rootfs (never trigger on a bare port or arbitrary cmdline arg alone)
 		panelHits := append([]string(nil), probe.PanelMarkers...)
 		for _, p := range matchExec(bins, panelBinSigs(), nil) {
 			panelHits = append(panelHits, "proc:"+p)
-		}
-		for _, p := range matchAny(argCorpus, panelArgSigs()) {
-			panelHits = append(panelHits, "path:"+p)
-		}
-		for _, port := range probe.PanelListenPorts {
-			panelHits = append(panelHits, fmt.Sprintf("listen:%d", port))
 		}
 		rootfsTotal := 0
 		var rootfsEvidence []string
@@ -258,6 +253,9 @@ func AnalyzeService(
 		sort.Strings(rootfsEvidence)
 		if len(panelHits) > 0 || rootfsTotal > 0 {
 			evParts := panelHits
+			for _, port := range probe.PanelListenPorts {
+				evParts = append(evParts, fmt.Sprintf("listen:%d", port))
+			}
 			if len(rootfsEvidence) > 0 {
 				evParts = append(evParts, "客机目录: "+strings.Join(rootfsEvidence, ", "))
 			}
@@ -304,7 +302,16 @@ func AnalyzeService(
 				fmt.Sprintf("child_pid_ns=%d, init_ns=%d, DNAT=%d", probe.ChildPIDNSCount, len(initNS), probe.DNATCount))
 		}
 
-		// Exposed /dev/kvm without active nested hypervisor
+		// Libvirt daemon running inside guest without an active VM process yet
+		if !hasRule(findings, "NESTED_KVM_ACTIVE") && !hasRule(findings, "RESELL_PANEL_DETECTED") {
+			if matched := matchExec(bins, libvirtBinSigs(), nil); len(matched) > 0 {
+				add("LIBVIRT_DAEMON_ACTIVE", CatNestedVirt, SevMedium, 45,
+					"检测到虚拟化管理守护进程运行",
+					"命中进程: "+strings.Join(matched, ", "))
+			}
+		}
+
+		// Exposed /dev/kvm without active nested hypervisor (informational only: PVE cpu:host exposes this cleanly)
 		hasKVMMod := false
 		for _, mod := range probe.LoadedVirtModules {
 			if mod == "kvm_intel" || mod == "kvm_amd" || mod == "kvm" {
@@ -312,9 +319,12 @@ func AnalyzeService(
 				break
 			}
 		}
-		if probe.HasDevKVM && hasKVMMod && !hasRule(findings, "NESTED_KVM_ACTIVE") && !hasRule(findings, "RESELL_PANEL_DETECTED") {
-			add("KVM_DEV_EXPOSED", CatNestedVirt, SevLow, 20,
-				"虚拟机暴露了 /dev/kvm 嵌套虚拟化能力（建议检查宿主机 CPU flag）",
+		if probe.HasDevKVM && hasKVMMod &&
+			!hasRule(findings, "NESTED_KVM_ACTIVE") &&
+			!hasRule(findings, "RESELL_PANEL_DETECTED") &&
+			!hasRule(findings, "LIBVIRT_DAEMON_ACTIVE") {
+			add("KVM_DEV_EXPOSED", CatInfo, SevInfo, 0,
+				"宿主机透传了 /dev/kvm 硬件虚拟化能力（当前未运行嵌套虚拟化进程）",
 				"存在 /dev/kvm 且已加载模块: "+strings.Join(probe.LoadedVirtModules, ", "))
 		}
 

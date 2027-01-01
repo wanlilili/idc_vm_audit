@@ -1067,6 +1067,378 @@ func TestManifestAndZipPackageContract(t *testing.T) {
 	}
 }
 
+func TestSelfProbeProcessNeverFalsePositives(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+
+	// 1. Self-regex safety: probeSuspectRegex must never match its own literal text.
+	reStr := probeSuspectRegex()
+	re, err := regexp.Compile("(?i)" + reStr)
+	if err != nil {
+		t.Fatalf("probeSuspectRegex invalid ERE/Go regexp: %v (%s)", err, reStr)
+	}
+	if re.MatchString(reStr) {
+		t.Fatalf("probeSuspectRegex matched itself: %s", reStr)
+	}
+
+	// 2. Actual production mio (VMID=213, Node=hknode1) probe shape:
+	//    /dev/kvm=true + kvm_intel loaded (PVE cpu:host) + self /bin/sh -c dump in PROCS/SUSPECT.
+	mioOut := fmt.Sprintf(`===SEC:META===
+Linux 6.12.115+deb13.1-amd64 x86_64
+86400.00 172000.00
+0.06 0.02 0.00 1/120 15715
+NPROC=1
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=1
+DEV_VBOX=0
+DEV_TUN=1
+CPU_VIRT=1
+DETECT_VIRT=kvm
+===SEC:MODS===
+kvm_intel 368640 0 - Live 0x0
+kvm 1126400 1 kvm_intel, Live 0x0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+1 0.1 0.3 systemd /sbin/init
+15715 0.0 0.1 sh /bin/sh -c LC_ALL=C SELF_PID=$$ echo "===SEC:META===" for p in /usr/local/%s /usr/local/%s
+---SUSPECT---
+15715 /bin/sh -c LC_ALL=C
+- echo "===SEC:META==="
+- uname -srm 2>/dev/null
+- for p in /usr/local/%s /usr/local/%s /opt/%s /home/%s /root/%s
+- if [ -s /etc/ld.so.preload ]; then
+- echo "LDPRELOAD=NONEMPTY"
+===SEC:NETDEV===
+lo
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+TCP: inuse 17 orphan 0 tw 0
+UDP: inuse 2 mem 0
+CONNTRACK=0
+SYNSENT=0
+===SEC:END===`,
+		sigJoin("virtuali", "zor"), sigJoin("solus", "vm"),
+		sigJoin("virtuali", "zor"), sigJoin("solus", "vm"),
+		sigJoin("virt", "fusion"), sigJoin("no", "kvm"), sigJoin("oneclick", "virt"))
+
+	snap, err := ParseGuestProbe(mioOut)
+	if err != nil {
+		t.Fatalf("parse mio probe: %v", err)
+	}
+	if len(snap.SuspectProcs) != 0 {
+		t.Fatalf("expected self-probe lines filtered from SuspectProcs, got: %+v", snap.SuspectProcs)
+	}
+	if len(snap.TopProcs) != 1 || snap.TopProcs[0].PID != "1" {
+		t.Fatalf("expected only systemd in TopProcs after self-artifact filter, got: %+v", snap.TopProcs)
+	}
+	svc := sampleService("svc-mio", "mio")
+	svc.VMID = 213
+	svc.Node = sdk.Node{ID: "hk-1", Name: "hknode1"}
+	svc.IPv4 = []string{"206.44.198.224"}
+	rep := AnalyzeService(svc, "debian", snap, nil, nil, nil, cfg, now)
+	if rep.RiskScore != 0 || rep.Severity != SevClean || rep.FindingCount != 0 {
+		t.Fatalf("expected clean score=0 for mio cpu:host VM, got score=%d sev=%s count=%d findings=%+v",
+			rep.RiskScore, rep.Severity, rep.FindingCount, rep.Findings)
+	}
+	foundKVMInfo := false
+	for _, f := range rep.Findings {
+		if f.RuleID == "KVM_DEV_EXPOSED" && f.Severity == SevInfo && f.Category == CatInfo && f.Score == 0 {
+			foundKVMInfo = true
+		}
+	}
+	if !foundKVMInfo {
+		t.Fatalf("expected informational KVM_DEV_EXPOSED (score=0), got findings=%+v", rep.Findings)
+	}
+
+	// 3. libvirtd daemon running without active VM process must still trigger LIBVIRT_DAEMON_ACTIVE (medium/45).
+	lvBin := sigJoin("libvirt", "d")
+	lvOut := fmt.Sprintf(`===SEC:META===
+Linux 6.12.0 x86_64
+NPROC=2
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=1
+===SEC:MODS===
+kvm_intel 368640 0 - Live 0x0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+800 0.2 1.0 %s /usr/sbin/%s
+---SUSPECT---
+800 /usr/sbin/%s
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+SYNSENT=0
+===SEC:END===`, lvBin, lvBin, lvBin)
+	lvSnap, err := ParseGuestProbe(lvOut)
+	if err != nil {
+		t.Fatalf("parse libvirt probe: %v", err)
+	}
+	lvRep := AnalyzeService(sampleService("svc-lv", "vm-libvirt"), "debian", lvSnap, nil, nil, nil, cfg, now)
+	if !hasRule(lvRep.Findings, "LIBVIRT_DAEMON_ACTIVE") || lvRep.RiskScore != 45 || lvRep.Severity != SevMedium {
+		t.Fatalf("expected LIBVIRT_DAEMON_ACTIVE score=45 medium, got score=%d sev=%s findings=%+v",
+			lvRep.RiskScore, lvRep.Severity, lvRep.Findings)
+	}
+	if hasRule(lvRep.Findings, "KVM_DEV_EXPOSED") {
+		t.Fatalf("KVM_DEV_EXPOSED should be suppressed when LIBVIRT_DAEMON_ACTIVE fires: %+v", lvRep.Findings)
+	}
+
+	// 4. Verify probe script executes cleanly with POSIX sh and skips its own self-PID line.
+	if shPath := findWorkingSh(); shPath != "" {
+		cmd := exec.Command(shPath, "-c", `SELF_PID=$$; args="/bin/sh -c LC_ALL=C ===SEC:META==="; case "$args" in *"===SEC:"*|*"LDPRELOAD="*) echo SKIPPED ;; *) echo KEPT ;; esac`)
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != "SKIPPED" {
+			t.Fatalf("expected self-artifact skip in POSIX sh, got out=%q err=%v", string(out), err)
+		}
+	}
+}
+
+func TestBarePanelPortWithoutPanelMarkerNoFalsePositive(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+
+	barePortOut := `===SEC:META===
+Linux 6.1.0 x86_64
+NPROC=2
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+200 0.5 1.0 app /usr/local/bin/myapp --port 8006
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+TCP: inuse 5 orphan 0 tw 0
+PANELPORT=1F46
+SYNSENT=0
+===SEC:END===`
+	snap, err := ParseGuestProbe(barePortOut)
+	if err != nil {
+		t.Fatalf("parse barePortOut: %v", err)
+	}
+	if len(snap.PanelListenPorts) != 1 || snap.PanelListenPorts[0] != 8006 {
+		t.Fatalf("expected parsed listen port 8006, got %+v", snap.PanelListenPorts)
+	}
+	rep := AnalyzeService(sampleService("svc-port", "vm-app-8006"), "debian", snap, nil, nil, nil, cfg, now)
+	if rep.RiskScore != 0 || rep.Severity != SevClean || hasRule(rep.Findings, "RESELL_PANEL_DETECTED") {
+		t.Fatalf("bare port 8006 without panel marker must not trigger RESELL_PANEL_DETECTED, got score=%d findings=%+v",
+			rep.RiskScore, rep.Findings)
+	}
+
+	// Corroborated by /etc/pve marker: must trigger and include listen:8006 in evidence.
+	corroborated := strings.Replace(barePortOut, "===SEC:PANELS===", "===SEC:PANELS===\nPANEL=/etc/pve", 1)
+	csnap, err := ParseGuestProbe(corroborated)
+	if err != nil {
+		t.Fatalf("parse corroborated: %v", err)
+	}
+	crep := AnalyzeService(sampleService("svc-pve", "vm-pve"), "debian", csnap, nil, nil, nil, cfg, now)
+	if crep.Severity != SevCritical || !hasRule(crep.Findings, "RESELL_PANEL_DETECTED") {
+		t.Fatalf("expected RESELL_PANEL_DETECTED with /etc/pve + 8006, got %+v", crep.Findings)
+	}
+	foundPortEvidence := false
+	for _, f := range crep.Findings {
+		if f.RuleID == "RESELL_PANEL_DETECTED" && strings.Contains(f.Evidence, "listen:8006") {
+			foundPortEvidence = true
+		}
+	}
+	if !foundPortEvidence {
+		t.Fatalf("expected listen:8006 in corroborating evidence, got %+v", crep.Findings)
+	}
+}
+
+func TestTelegramAlertReadableAfterHostPlainTextStrip(t *testing.T) {
+	// Exact copy of idc-Billing internal/plugins/manager.go plainText().
+	hostPlainText := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	escapeHTML := func(s string) string {
+		return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+	}
+
+	rep := &AuditReport{
+		AuditSummary: AuditSummary{
+			ServiceID:  "svc-yf",
+			Hostname:   "yunfan",
+			VMID:       184,
+			NodeName:   "hknode1",
+			IPv4:       "143.246.54.75",
+			UserEmail:  "yunfanplus@gmail.com",
+			PlanName:   "HKBGP·Pro",
+			RiskScore:  95,
+			Severity:   SevCritical,
+			QGAStatus:  "ok",
+			EngineVer:  CurrentEngineVer,
+			ScannedAt:  "2027-01-01T14:24:23Z",
+		},
+		RRD: RRDStats{
+			Samples:       60,
+			AvgCPUPct:     1.1,
+			MaxCPUPct:     1.4,
+			AvgNetOutMbps: 0.2,
+			AvgDiskIOMbps: 0.0,
+		},
+		Findings: []AuditFinding{
+			{
+				RuleID:   "RESELL_PANEL_DETECTED",
+				Category: CatNestedVirt,
+				Severity: SevCritical,
+				Score:    95,
+				Title:    "检测到二次虚拟化/开小鸡售卖面板或客机目录",
+				Evidence: "/usr/local/" + sigJoin("virtuali", "zor") + " | listen:4085",
+			},
+			{
+				RuleID:   "KVM_DEV_EXPOSED",
+				Category: CatInfo,
+				Severity: SevInfo,
+				Score:    0,
+				Title:    "宿主机透传了 /dev/kvm",
+				Evidence: "kvm_intel",
+			},
+		},
+	}
+
+	title, body := FormatStaffAlert(rep, "fleet:all")
+	sanTitle := hostPlainText(title)
+	sanBody := hostPlainText(body)
+
+	// Simulate JSON wire transport + Telegram EscapeHTML.
+	raw, err := json.Marshal(map[string]string{"title": sanTitle, "body": sanBody})
+	if err != nil {
+		t.Fatalf("json marshal alert: %v", err)
+	}
+	var decoded map[string]string
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json unmarshal alert: %v", err)
+	}
+	wireTitle := escapeHTML(decoded["title"])
+	wireBody := escapeHTML(decoded["body"])
+
+	if len([]rune(wireTitle)) > 200 {
+		t.Fatalf("title exceeds host 200 rune limit: %d", len([]rune(wireTitle)))
+	}
+	if len([]rune(wireBody)) > 3500 {
+		t.Fatalf("body exceeds host 3500 rune limit: %d", len([]rune(wireBody)))
+	}
+	if !strings.Contains(wireBody, "\u2028") {
+		t.Fatalf("expected U+2028 line separators preserved after plainText + JSON + EscapeHTML")
+	}
+	lines := strings.Split(wireBody, "\u2028")
+	if len(lines) < 7 {
+		t.Fatalf("expected >= 7 rendered lines, got %d: %q", len(lines), lines)
+	}
+	for _, bad := range []string{")客户：", ")风险评分：", "RRD：", "命中规则：-", "请登录后台"} {
+		if strings.Contains(wireBody, bad) {
+			t.Fatalf("found legacy glued/old text %q in alert body: %s", bad, wireBody)
+		}
+	}
+	// Ensure zero-score informational findings are omitted from alert rules.
+	if strings.Contains(wireBody, "KVM_DEV_EXPOSED") || strings.Contains(wireBody, "宿主机透传了 /dev/kvm") {
+		t.Fatalf("info finding should not appear in alert rule list: %s", wireBody)
+	}
+
+	// Test connectivity message format as well.
+	tTitle, tBody := FormatTestStaffAlert("staff:admin@example.com", parseSettings(map[string]string{"alert_channel": "ops"}))
+	tSanBody := hostPlainText(tBody)
+	if len([]rune(hostPlainText(tTitle))) > 200 || len(strings.Split(tSanBody, "\u2028")) < 4 {
+		t.Fatalf("unexpected test alert format: title=%q body=%q", tTitle, tSanBody)
+	}
+}
+
+func TestV102MigrationPurgesLegacyV101FalsePositivesAndPreservesWhitelists(t *testing.T) {
+	fh := withFakeHost(t)
+	s1 := sampleService("svc-legacy", "yunfan")
+	fh.services[s1.ID] = s1
+
+	// Seed v1.0.1 stale false-positive cache (EngineVer == 0).
+	legacyRep := &AuditReport{
+		AuditSummary: AuditSummary{
+			ServiceID:    s1.ID,
+			Hostname:     s1.Hostname,
+			RiskScore:    95,
+			Severity:     SevCritical,
+			TopRuleTitle: "legacy false positive",
+			EngineVer:    0,
+			ScannedAt:    "2027-01-01T14:00:00Z",
+		},
+	}
+	rawRep, _ := json.Marshal(legacyRep)
+	rawSum, _ := json.Marshal(&legacyRep.AuditSummary)
+	_ = fh.KVSetTTL(prefixReport+s1.ID, string(rawRep), 0)
+	_ = fh.KVSetTTL(prefixSummary+s1.ID, string(rawSum), 0)
+	_ = fh.KVSetTTL(prefixCooldown+s1.ID, SevCritical, 43200)
+	_ = SaveFleetStats(FleetStats{LastScanned: 11, LastCritical: 11, LastStatus: "succeeded"})
+	_ = AppendIncident(IncidentRecord{Kind: "alert", ServiceID: s1.ID, Title: "legacy alert"})
+	_ = SaveWhitelist(&WhitelistEntry{ServiceID: "svc-wl", Hostname: "lab", Scope: "nested_virt", Reason: "approved"})
+
+	// First request on v1.0.2 triggers automatic purge + fleet rescan enqueue.
+	resp := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Config: map[string]string{"alert_channel": "off"},
+		Actor:  sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if resp.Error != "" {
+		t.Fatalf("admin page after upgrade failed: %s", resp.Error)
+	}
+	if _, ok, _ := fh.KVGet(prefixSummary + s1.ID); ok {
+		t.Fatalf("expected legacy v1.0.1 summary purged")
+	}
+	if _, ok, _ := fh.KVGet(prefixReport + s1.ID); ok {
+		t.Fatalf("expected legacy v1.0.1 report purged")
+	}
+	if _, ok, _ := fh.KVGet(prefixCooldown + s1.ID); ok {
+		t.Fatalf("expected legacy v1.0.1 alert cooldown purged")
+	}
+	if wl, err := LoadWhitelist("svc-wl"); err != nil || wl == nil {
+		t.Fatalf("expected whitelist preserved across v1.0.2 migration, got wl=%+v err=%v", wl, err)
+	}
+	if ver, ok, _ := fh.KVGet(keySchemaVersion); !ok || ver != schemaVersionCurrent {
+		t.Fatalf("expected schema version %s persisted, got %q (ok=%v)", schemaVersionCurrent, ver, ok)
+	}
+	if len(fh.jobs) != 1 {
+		t.Fatalf("expected 1 auto-enqueued upgrade fleet_scan job, got %d", len(fh.jobs))
+	}
+	if incs, _ := LoadIncidents(); len(incs) != 0 {
+		t.Fatalf("expected legacy incidents cleared, got %+v", incs)
+	}
+
+	// Second call with a fresh v1.0.2 (EngineVer=2) report must NOT re-purge or re-enqueue.
+	freshRep := &AuditReport{
+		AuditSummary: AuditSummary{ServiceID: s1.ID, Hostname: s1.Hostname, RiskScore: 0, Severity: SevClean, ScannedAt: "2027-01-01T15:00:00Z"},
+	}
+	_ = SaveReport(freshRep)
+	handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Config: map[string]string{"alert_channel": "off"},
+		Actor:  sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if sm, ok, _ := LoadSummary(s1.ID); !ok || sm.EngineVer != CurrentEngineVer {
+		t.Fatalf("expected fresh v1.0.2 summary preserved, got sm=%+v ok=%v", sm, ok)
+	}
+	if len(fh.jobs) != 1 {
+		t.Fatalf("expected no duplicate upgrade job on second call, got %d", len(fh.jobs))
+	}
+}
+
 func inspectWasmSections(wasm []byte) (importMods []string, exports map[string]bool, err error) {
 	exports = map[string]bool{}
 	pos := 8

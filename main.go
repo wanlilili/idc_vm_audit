@@ -24,6 +24,10 @@ func handle(req *sdk.Request) *sdk.Response {
 
 	cfg := parseSettings(req.Config)
 
+	if purged, _ := EnsureV102Migration(); purged > 0 && req.Kind != sdk.KindJob {
+		_, _, _ = EnqueueFleetScan("all", "upgrade:v1.0.2")
+	}
+
 	switch req.Kind {
 	case sdk.KindAdminPage:
 		return handleAdminPage(req, cfg)
@@ -59,7 +63,13 @@ func handleEvent(req *sdk.Request, cfg Settings) *sdk.Response {
 		return &sdk.Response{}
 	}
 	switch req.Event.Name {
-	case sdk.EventPluginEnabled, sdk.EventPluginConfigured, sdk.EventPluginUpgraded:
+	case sdk.EventPluginEnabled, sdk.EventPluginConfigured:
+		if _, err := SyncPatrolSchedule(cfg); err != nil {
+			host.Log("warn", "sync patrol schedule failed: "+err.Error())
+		}
+
+	case sdk.EventPluginUpgraded:
+		_ = ClearAllAlertCooldowns()
 		if _, err := SyncPatrolSchedule(cfg); err != nil {
 			host.Log("warn", "sync patrol schedule failed: "+err.Error())
 		}
