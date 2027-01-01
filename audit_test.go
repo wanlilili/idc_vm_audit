@@ -1439,6 +1439,380 @@ func TestV102MigrationPurgesLegacyV101FalsePositivesAndPreservesWhitelists(t *te
 	}
 }
 
+func TestIPHijackAndARPSpoofDetection(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+
+	// 1. Clean VM with RFC1918, CGNAT, Clash fake-IP, docker0, wg0, tun0 — must be Score 0!
+	benignNet := `===SEC:META===
+Linux 6.12.0 x86_64
+NPROC=2
+PROCCNT=100
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:EXE===
+===SEC:PROCS===
+1 0.1 0.2 systemd /sbin/init
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+docker0
+wg0
+tun0
+IFADDR=eth0|198.51.100.10
+IFADDR=eth0|10.0.0.5
+IFADDR=eth0|172.16.1.2
+IFADDR=eth0|192.168.1.10
+IFADDR=eth0|100.64.0.1
+IFADDR=eth0|198.18.0.1
+IFADDR=docker0|172.17.0.1
+IFADDR=wg0|203.0.113.99
+IFADDR=tun0|203.0.113.88
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+SYNSENT=0
+===SEC:END===`
+	bsnap, err := ParseGuestProbe(benignNet)
+	if err != nil {
+		t.Fatalf("parse benignNet: %v", err)
+	}
+	brep := AnalyzeService(sampleService("svc-net-ok", "vm-net-ok"), "debian", bsnap, nil, nil, nil, cfg, now)
+	if brep.RiskScore != 0 || brep.Severity != SevClean {
+		t.Fatalf("expected clean score=0 for private/CGNAT/fake-IP/tunnel IPs, got score=%d findings=%+v", brep.RiskScore, brep.Findings)
+	}
+
+	// 2. Same-/24 public IP hijacking on eth0 -> UNAUTHORIZED_IP_HIJACK (Critical 96).
+	hijackOut := strings.Replace(benignNet, "IFADDR=eth0|198.51.100.10", "IFADDR=eth0|198.51.100.10\nIFADDR=eth0|198.51.100.99", 1)
+	hsnap, _ := ParseGuestProbe(hijackOut)
+	hrep := AnalyzeService(sampleService("svc-hijack", "vm-hijack"), "debian", hsnap, nil, nil, nil, cfg, now)
+	if !hasRule(hrep.Findings, "UNAUTHORIZED_IP_HIJACK") || hrep.RiskScore < 96 || hrep.Severity != SevCritical {
+		t.Fatalf("expected UNAUTHORIZED_IP_HIJACK critical 96, got score=%d findings=%+v", hrep.RiskScore, hrep.Findings)
+	}
+	// network_abuse partial whitelist must NOT exempt UNAUTHORIZED_IP_HIJACK!
+	ReapplyWhitelistToReport(hrep, &WhitelistEntry{ServiceID: "svc-hijack", Scope: "network_abuse", Reason: "allow p2p"})
+	if hrep.RiskScore < 96 || !hasRule(hrep.Findings, "UNAUTHORIZED_IP_HIJACK") {
+		t.Fatalf("network_abuse whitelist must not exempt UNAUTHORIZED_IP_HIJACK, got score=%d findings=%+v", hrep.RiskScore, hrep.Findings)
+	}
+
+	// 3. Different-/24 unregistered public IP -> UNAUTHORIZED_IP_BINDING (High 72).
+	otherOut := strings.Replace(benignNet, "IFADDR=eth0|198.51.100.10", "IFADDR=eth0|198.51.100.10\nIFADDR=eth0|203.0.113.55", 1)
+	osnap, _ := ParseGuestProbe(otherOut)
+	orep := AnalyzeService(sampleService("svc-other-ip", "vm-other-ip"), "debian", osnap, nil, nil, nil, cfg, now)
+	if !hasRule(orep.Findings, "UNAUTHORIZED_IP_BINDING") || orep.RiskScore != 72 || orep.Severity != SevHigh {
+		t.Fatalf("expected UNAUTHORIZED_IP_BINDING high 72, got score=%d findings=%+v", orep.RiskScore, orep.Findings)
+	}
+
+	// 4. Active ARP spoofing tool -> ARP_SPOOF_TOOL_ACTIVE (Critical 95).
+	arpTool := sigJoin("arp", "spoof")
+	arpOut := strings.Replace(benignNet, "---SUSPECT---", "---SUSPECT---\n910 /usr/sbin/"+arpTool+" -i eth0 -t 198.51.100.1 198.51.100.2", 1)
+	asnap, _ := ParseGuestProbe(arpOut)
+	arep := AnalyzeService(sampleService("svc-arp", "vm-arp"), "debian", asnap, nil, nil, nil, cfg, now)
+	if !hasRule(arep.Findings, "ARP_SPOOF_TOOL_ACTIVE") || arep.Severity != SevCritical {
+		t.Fatalf("expected ARP_SPOOF_TOOL_ACTIVE critical, got score=%d findings=%+v", arep.RiskScore, arep.Findings)
+	}
+}
+
+func TestFilelessShmDeletedExeAndFakeKernelThread(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+
+	// 1. Upgraded system daemon (/usr/sbin/sshd (deleted)) must stay clean (Score 0).
+	cleanUpgrade := `===SEC:META===
+Linux 6.12.0 x86_64
+NPROC=2
+PROCCNT=120
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:MODS===
+ext4
+kvm_intel
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:EXE===
+===SEC:PROCS===
+1 0.1 0.2 systemd /sbin/init
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+SYNSENT=0
+===SEC:END===`
+	csnap, err := ParseGuestProbe(cleanUpgrade)
+	if err != nil {
+		t.Fatalf("parse cleanUpgrade: %v", err)
+	}
+	crep := AnalyzeService(sampleService("svc-apt", "vm-apt"), "debian", csnap, nil, nil, nil, cfg, now)
+	if crep.RiskScore != 0 || crep.Severity != SevClean {
+		t.Fatalf("expected clean score=0, got score=%d findings=%+v", crep.RiskScore, crep.Findings)
+	}
+	// Verify script does NOT match /usr/sbin/sshd (deleted) in DELEXE case branch.
+	if shPath := findWorkingSh(); shPath != "" {
+		check := `for exe in "/usr/sbin/sshd (deleted)" "/tmp/.x (deleted)" "/dev/shm/.m"; do
+  case "$exe" in
+    /tmp/*" (deleted)"|/var/tmp/*" (deleted)"|/dev/shm/*" (deleted)"|/run/*" (deleted)"|/root/*" (deleted)"|/home/*" (deleted)") echo "DEL:$exe" ;;
+    /dev/shm/*|/run/shm/*|/tmp/.*|/var/tmp/.*) echo "SHM:$exe" ;;
+  esac
+done`
+		out, cerr := exec.Command(shPath, "-c", check).CombinedOutput()
+		if cerr != nil {
+			t.Fatalf("sh exe filter check failed: %v %s", cerr, string(out))
+		}
+		got := strings.TrimSpace(string(out))
+		if strings.Contains(got, "sshd") || !strings.Contains(got, "DEL:/tmp/.x") || !strings.Contains(got, "SHM:/dev/shm/.m") {
+			t.Fatalf("unexpected exe filter output: %q", got)
+		}
+	}
+
+	// 2. /dev/shm + deleted /tmp exe + fake kernel thread + LKM rootkit + UID-0 backdoor + modern miner + sysbox.
+	rkMod := sigJoin("diamor", "phine")
+	newMiner := sigJoin("rqi", "ner")
+	sysbox := sigJoin("sysbox-", "mgr")
+	badOut := fmt.Sprintf(`===SEC:META===
+Linux 6.12.0 x86_64
+0.0 0.0
+18.00 18.00 16.00 8/2600 999
+NPROC=2
+PROCCNT=2600
+UID0=svcbackdoor
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:MODS===
+ext4
+%s
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:EXE===
+KFAKE=444|[kworker/0:2]|/usr/bin/python3
+SHMEXE=555|.m|/dev/shm/.miner
+DELEXE=556|.x|/tmp/.x (deleted)
+===SEC:PROCS===
+555 95.0 10.0 %s /dev/shm/.%s
+600 5.0 2.0 %s /usr/bin/%s
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+SYNSENT=0
+===SEC:END===`, rkMod, newMiner, newMiner, sysbox, sysbox)
+	bsnap, _ := ParseGuestProbe(badOut)
+	brep := AnalyzeService(sampleService("svc-rk", "vm-rk"), "debian", bsnap, nil, nil, nil, cfg, now)
+	for _, want := range []string{
+		"LKM_ROOTKIT_DETECTED",
+		"KERNEL_THREAD_MASQUERADE",
+		"FILELESS_OR_SHM_EXEC",
+		"EXTRA_UID0_ACCOUNT",
+		"MINER_PROCESS_DETECTED",
+		"NESTED_SYSTEM_CONTAINER_RUNTIME",
+		"GUEST_OVERLOAD_THRASHING",
+	} {
+		if !hasRule(brep.Findings, want) {
+			t.Fatalf("missing expected rule %s in findings: %+v", want, brep.Findings)
+		}
+	}
+}
+
+func TestOutboundBruteforceSMTPSpamTorAndDDoS(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+
+	ddosBin := sigJoin("mhd", "dos")
+	abuseOut := fmt.Sprintf(`===SEC:META===
+Linux 6.12.0 x86_64
+NPROC=2
+PROCCNT=150
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:EXE===
+TORPROC=700
+===SEC:PROCS===
+701 30.0 2.0 %s /tmp/%s
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+TCP: inuse 120 orphan 0 tw 5
+UDP: inuse 3000 mem 0
+CONNTRACK=200
+SYNSENT=20
+TORPORT=2329
+OUT_SMTP25=12|20
+OUT_BRUTE=42|60
+===SEC:END===`, ddosBin, ddosBin)
+	snap, err := ParseGuestProbe(abuseOut)
+	if err != nil {
+		t.Fatalf("parse abuseOut: %v", err)
+	}
+	metrics := &sdk.MetricsResult{
+		CPUPercent:  []sdk.ChartPoint{{Ts: 1, Value: 40}, {Ts: 2, Value: 45}, {Ts: 3, Value: 42}},
+		NetOutBytes: []sdk.ChartPoint{{Ts: 1, Value: 8e6}, {Ts: 2, Value: 8e6}, {Ts: 3, Value: 8e6}},    // 64 Mbps
+		NetInBytes:  []sdk.ChartPoint{{Ts: 1, Value: 15e6}, {Ts: 2, Value: 15e6}, {Ts: 3, Value: 15e6}}, // 120 Mbps
+	}
+	svc := sampleService("svc-abuse", "vm-abuse")
+	rep := AnalyzeService(svc, "debian", snap, nil, metrics, nil, cfg, now)
+	for _, want := range []string{
+		"DDOS_TOOL_ACTIVE",
+		"OUTBOUND_BRUTEFORCE_ACTIVE",
+		"SMTP_SPAM_SUSPECTED",
+		"UDP_FLOOD_SUSPECTED",
+		"TOR_RELAY_ACTIVE",
+		"NET_IN_SUSTAINED_HIGH",
+	} {
+		if !hasRule(rep.Findings, want) {
+			t.Fatalf("missing expected rule %s in findings: %+v", want, rep.Findings)
+		}
+	}
+
+	// Quiet Tor client (flag_tor=true, no ORPort/DirPort, low TCP_inuse) must NOT trigger TOR_RELAY_ACTIVE.
+	quietTor := `===SEC:META===
+Linux 6.12.0 x86_64
+NPROC=1
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:EXE===
+TORPROC=700
+===SEC:PROCS===
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+TCP: inuse 12 orphan 0 tw 0
+SYNSENT=0
+===SEC:END===`
+	qsnap, _ := ParseGuestProbe(quietTor)
+	qrep := AnalyzeService(sampleService("svc-tor-cli", "vm-tor-cli"), "debian", qsnap, nil, nil, nil, cfg, now)
+	if hasRule(qrep.Findings, "TOR_RELAY_ACTIVE") || qrep.RiskScore != 0 {
+		t.Fatalf("quiet tor client should stay clean, got score=%d findings=%+v", qrep.RiskScore, qrep.Findings)
+	}
+
+	// FlagTor=false disables Tor relay alerting.
+	noTorCfg := parseSettings(map[string]string{"flag_tor": "false"})
+	nrep := AnalyzeService(svc, "debian", snap, nil, metrics, nil, noTorCfg, now)
+	if hasRule(nrep.Findings, "TOR_RELAY_ACTIVE") {
+		t.Fatalf("expected TOR_RELAY_ACTIVE disabled when flag_tor=false")
+	}
+
+	// Check probe script length stays well below 8192 bytes (target < 7500).
+	script := BuildGuestProbeScript()
+	if len(script) >= 7500 {
+		t.Fatalf("probe script too close to 8192 limit: %d bytes", len(script))
+	}
+}
+
+func TestSmartQGAErrorClassificationAndLifecycleEvents(t *testing.T) {
+	fh := withFakeHost(t)
+	cfgMap := map[string]string{"alert_channel": "off"}
+	cfg := parseSettings(cfgMap)
+	now := time.Now().UTC()
+	svc := sampleService("svc-qga", "vm-qga")
+	fh.services[svc.ID] = svc
+
+	// 1. ErrAgentExecDisabled -> exec_blocked + QGA_EXEC_BLOCKED (High 70).
+	rBlocked := AnalyzeService(svc, "debian", nil, errors.New("proxmox: guest agent exec disabled: has been disabled"), nil, nil, cfg, now)
+	if rBlocked.QGAStatus != "exec_blocked" || !hasRule(rBlocked.Findings, "QGA_EXEC_BLOCKED") || rBlocked.RiskScore != 70 {
+		t.Fatalf("expected exec_blocked / 70 pts, got qga=%s score=%d findings=%+v", rBlocked.QGAStatus, rBlocked.RiskScore, rBlocked.Findings)
+	}
+	// 2. VM not running on PVE -> skipped_stopped (0 pts).
+	rStopped := AnalyzeService(svc, "debian", nil, errors.New("VM 153 is not running"), nil, nil, cfg, now)
+	if rStopped.QGAStatus != "skipped_stopped" || rStopped.RiskScore != 0 {
+		t.Fatalf("expected skipped_stopped / 0 pts, got qga=%s score=%d", rStopped.QGAStatus, rStopped.RiskScore)
+	}
+	// 3. Host RBAC / self-dealing / migration / permission errors -> skipped_host_gate (0 pts).
+	for _, msg := range []string{
+		"operating on your own service needs a second pair of hands",
+		"dual approval required",
+		"cannot modify this server during a migration",
+		"this service is held by staff",
+		"proxmox: guest agent permission denied",
+		"permission check failed",
+		"the service has no guest",
+		"proxmox: guest agent is QEMU-only",
+	} {
+		rg := AnalyzeService(svc, "debian", nil, errors.New(msg), nil, nil, cfg, now)
+		if rg.QGAStatus != "skipped_host_gate" || rg.RiskScore != 0 {
+			t.Fatalf("error %q expected skipped_host_gate/0, got qga=%s score=%d", msg, rg.QGAStatus, rg.RiskScore)
+		}
+	}
+
+	// 4. Lifecycle events: save a violation, suspend/unsuspend, reinstall (purges stale + enqueues rescan), migrate.
+	_ = SaveReport(&AuditReport{
+		AuditSummary: AuditSummary{
+			ServiceID: svc.ID, Hostname: svc.Hostname, NodeID: svc.Node.ID, NodeName: svc.Node.Name,
+			RiskScore: 95, Severity: SevCritical, QGAStatus: "ok", ScannedAt: now.Format(time.RFC3339),
+		},
+	})
+	SetAlertCooldown(svc.ID, SevCritical, 12)
+
+	handle(&sdk.Request{Kind: sdk.KindEvent, Config: cfgMap, Service: svc, Event: &sdk.Event{Name: sdk.EventServiceSuspended}})
+	if sm, ok, _ := LoadSummary(svc.ID); !ok || sm.ServiceStatus != "suspended" {
+		t.Fatalf("expected suspended status synced, got %+v ok=%v", sm, ok)
+	}
+
+	handle(&sdk.Request{Kind: sdk.KindEvent, Config: cfgMap, Service: svc, Event: &sdk.Event{Name: sdk.EventServiceUnsuspended}})
+	if sm, ok, _ := LoadSummary(svc.ID); !ok || sm.ServiceStatus != "active" {
+		t.Fatalf("expected active status synced on unsuspend, got %+v ok=%v", sm, ok)
+	}
+
+	// Export CSV API works with formula-injection protection.
+	expResp := handle(&sdk.Request{
+		Kind: sdk.KindAPI, Endpoint: "export", Config: cfgMap,
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1"},
+	})
+	csvStr, _ := expResp.Data["csv"].(string)
+	if expResp.StatusCode != 200 || !strings.Contains(csvStr, "service_id,hostname") || !strings.Contains(csvStr, svc.Hostname) {
+		t.Fatalf("unexpected export API response: %+v", expResp)
+	}
+	if safe := csvSafeCell("=CMD|' /C calc'!A0"); !strings.HasPrefix(safe, "'=") {
+		t.Fatalf("expected csv formula neutralization, got %q", safe)
+	}
+
+	// Reinstall clears stale violation + cooldown and schedules a fresh scan.
+	handle(&sdk.Request{Kind: sdk.KindEvent, Config: cfgMap, Service: svc, Event: &sdk.Event{Name: sdk.EventServiceReinstalled}})
+	if _, ok, _ := LoadSummary(svc.ID); ok {
+		t.Fatalf("expected stale summary purged on service.reinstalled")
+	}
+	if _, ok, _ := LoadReport(svc.ID); ok {
+		t.Fatalf("expected stale report purged on service.reinstalled")
+	}
+	if AlertInCooldown(svc.ID) {
+		t.Fatalf("expected alert cooldown purged on service.reinstalled")
+	}
+	if len(fh.jobs) < 2 {
+		t.Fatalf("expected reinstall scan job enqueued (total >= 2 with unsuspend), got %d", len(fh.jobs))
+	}
+
+	// Migrate enqueues a fresh scan.
+	prevJobs := len(fh.jobs)
+	handle(&sdk.Request{Kind: sdk.KindEvent, Config: cfgMap, Service: svc, Event: &sdk.Event{Name: sdk.EventServiceMigrated}})
+	if len(fh.jobs) != prevJobs+1 {
+		t.Fatalf("expected migrate scan job enqueued, before=%d after=%d", prevJobs, len(fh.jobs))
+	}
+}
+
 func inspectWasmSections(wasm []byte) (importMods []string, exports map[string]bool, err error) {
 	exports = map[string]bool{}
 	pos := 8

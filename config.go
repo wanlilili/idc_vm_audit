@@ -21,6 +21,7 @@ type Settings struct {
 	DiskIOSustainedMBps      float64
 	ContainerResellThreshold int
 	FlagP2P                  bool
+	FlagTor                  bool
 	AlertChannel             string // "off" | "ops" | "admin"
 	AlertMinLevel            string // "critical" | "high" | "medium"
 	AlertCooldownHours       int
@@ -40,6 +41,7 @@ func parseSettings(raw map[string]string) Settings {
 		DiskIOSustainedMBps:      parseFloatClamp(raw["disk_io_sustained_mbps"], 120, 10, 100000),
 		ContainerResellThreshold: parseIntClamp(raw["container_resell_threshold"], 10, 3, 500),
 		FlagP2P:                  parseBool(raw["flag_p2p"], true),
+		FlagTor:                  parseBool(raw["flag_tor"], true),
 		AlertChannel:             strings.ToLower(strings.TrimSpace(raw["alert_channel"])),
 		AlertMinLevel:            strings.ToLower(strings.TrimSpace(raw["alert_min_level"])),
 		AlertCooldownHours:       parseIntClamp(raw["alert_cooldown_hours"], 12, 1, 168),

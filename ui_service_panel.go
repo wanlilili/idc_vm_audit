@@ -33,7 +33,7 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 	case "whitelist_save":
 		scope := strings.TrimSpace(req.Input["scope"])
 		switch scope {
-		case "all", "nested_virt", "containers", "resource_abuse":
+		case "all", "nested_virt", "containers", "resource_abuse", "network_abuse":
 		default:
 			scope = "nested_virt"
 		}

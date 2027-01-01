@@ -95,6 +95,74 @@ func handleEvent(req *sdk.Request, cfg Settings) *sdk.Response {
 			}
 		}
 
+	case sdk.EventServiceReinstalled:
+		if req.Service != nil && req.Service.ID != "" {
+			sid := req.Service.ID
+			_ = host.KVDelete(prefixSummary + sid)
+			_ = host.KVDelete(prefixReport + sid)
+			_ = host.KVDelete(prefixCooldown + sid)
+			if cfg.InScope(req.Service) {
+				hourBucket := host.Now().UTC().Format("2006010215")
+				_, err := host.JobEnqueue(jobKindSingleScan,
+					map[string]any{"service_id": sid},
+					sid,
+					"reinstall:"+sid+":"+hourBucket,
+					300, 2, 60)
+				if err != nil {
+					host.Log("warn", "enqueue reinstall scan failed: "+err.Error())
+				}
+			}
+		}
+
+	case sdk.EventServiceMigrated:
+		if req.Service != nil && req.Service.ID != "" && cfg.InScope(req.Service) {
+			sid := req.Service.ID
+			hourBucket := host.Now().UTC().Format("2006010215")
+			_, err := host.JobEnqueue(jobKindSingleScan,
+				map[string]any{"service_id": sid},
+				sid,
+				"migrate:"+sid+":"+hourBucket,
+				120, 2, 60)
+			if err != nil {
+				host.Log("warn", "enqueue migrate scan failed: "+err.Error())
+			}
+		}
+
+	case sdk.EventServiceSuspended:
+		if req.Service != nil && req.Service.ID != "" {
+			sid := req.Service.ID
+			if rep, ok, _ := LoadReport(sid); ok {
+				rep.ServiceStatus = "suspended"
+				_ = SaveReport(rep)
+			} else if sm, ok, _ := LoadSummary(sid); ok {
+				sm.ServiceStatus = "suspended"
+				_ = SaveSummary(sm)
+			}
+		}
+
+	case sdk.EventServiceUnsuspended:
+		if req.Service != nil && req.Service.ID != "" {
+			sid := req.Service.ID
+			if rep, ok, _ := LoadReport(sid); ok {
+				rep.ServiceStatus = "active"
+				_ = SaveReport(rep)
+			} else if sm, ok, _ := LoadSummary(sid); ok {
+				sm.ServiceStatus = "active"
+				_ = SaveSummary(sm)
+			}
+			if cfg.InScope(req.Service) {
+				hourBucket := host.Now().UTC().Format("2006010215")
+				_, err := host.JobEnqueue(jobKindSingleScan,
+					map[string]any{"service_id": sid},
+					sid,
+					"unsuspend:"+sid+":"+hourBucket,
+					180, 2, 60)
+				if err != nil {
+					host.Log("warn", "enqueue unsuspend scan failed: "+err.Error())
+				}
+			}
+		}
+
 	case sdk.EventServiceTerminated:
 		if req.Service != nil && req.Service.ID != "" {
 			DeleteServiceRecords(req.Service.ID)
@@ -246,6 +314,35 @@ func handleAdminAPI(req *sdk.Request, cfg Settings) *sdk.Response {
 				"job_id": jobID,
 				"mode":   mode,
 				"reused": reused,
+			},
+		}
+
+	case "export":
+		services, _ := listAllLiveServices()
+		allSums, _ := LoadAllSummaries()
+		sums := FilterSummariesInScope(allSums, services, cfg)
+		minLevel := strings.TrimSpace(req.Input["min_level"])
+		cat := strings.TrimSpace(req.Input["category"])
+		nodeID := strings.TrimSpace(req.Input["node_id"])
+		out := make([]AuditSummary, 0, len(sums))
+		for _, sm := range sums {
+			if minLevel != "" && severityRank(sm.Severity) < severityRank(minLevel) {
+				continue
+			}
+			if cat != "" && !containsString(sm.Categories, cat) {
+				continue
+			}
+			if nodeID != "" && sm.NodeID != nodeID {
+				continue
+			}
+			out = append(out, sm)
+		}
+		return &sdk.Response{
+			StatusCode: 200,
+			Data: map[string]any{
+				"csv":          buildAuditCSV(out),
+				"total":        len(out),
+				"generated_at": host.Now().UTC().Format("2006-01-02T15:04:05Z"),
 			},
 		}
 

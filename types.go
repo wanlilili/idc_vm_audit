@@ -123,6 +123,8 @@ type RRDStats struct {
 	AvgNetOutMbps    float64 `json:"avg_net_out_mbps"`
 	MaxNetOutMbps    float64 `json:"max_net_out_mbps"`
 	AvgNetInMbps     float64 `json:"avg_net_in_mbps"`
+	MaxNetInMbps     float64 `json:"max_net_in_mbps"`
+	NetInHighRatio   float64 `json:"net_in_high_ratio"`
 	AvgDiskIOMbps    float64 `json:"avg_disk_io_mbps"`
 	MaxDiskIOMbps    float64 `json:"max_disk_io_mbps"`
 	NetOutHighRatio  float64 `json:"net_out_high_ratio"`
@@ -146,45 +148,62 @@ type NSGuestProc struct {
 	Comm string `json:"comm"`
 }
 
+// InterfaceIP captures one guest IPv4 address bound to a network interface.
+type InterfaceIP struct {
+	Name string `json:"name"`
+	IP   string `json:"ip"`
+}
+
 // GuestProbeSnapshot is the parsed result of the read-only POSIX QGA probe.
 type GuestProbeSnapshot struct {
-	Uname              string        `json:"uname,omitempty"`
-	UptimeSec          float64       `json:"uptime_sec,omitempty"`
-	Load1              float64       `json:"load1,omitempty"`
-	Load5              float64       `json:"load5,omitempty"`
-	Load15             float64       `json:"load15,omitempty"`
-	CPUCores           int           `json:"cpu_cores,omitempty"`
-	LDPreloadNonEmpty  bool          `json:"ld_preload_non_empty,omitempty"`
-	LDPreloadContent   string        `json:"ld_preload_content,omitempty"`
-	HasDevKVM          bool          `json:"has_dev_kvm,omitempty"`
-	HasDevVbox         bool          `json:"has_dev_vbox,omitempty"`
-	HasDevTun          bool          `json:"has_dev_tun,omitempty"`
-	CPUFlagVirtCount   int           `json:"cpu_flag_virt_count,omitempty"`
-	DetectVirt         string        `json:"detect_virt,omitempty"`
-	LoadedVirtModules  []string      `json:"loaded_virt_modules,omitempty"`
-	PanelMarkers       []string      `json:"panel_markers,omitempty"`
+	Uname              string         `json:"uname,omitempty"`
+	UptimeSec          float64        `json:"uptime_sec,omitempty"`
+	Load1              float64        `json:"load1,omitempty"`
+	Load5              float64        `json:"load5,omitempty"`
+	Load15             float64        `json:"load15,omitempty"`
+	CPUCores           int            `json:"cpu_cores,omitempty"`
+	ProcCount          int            `json:"proc_count,omitempty"`
+	ExtraUID0Users     []string       `json:"extra_uid0_users,omitempty"`
+	LDPreloadNonEmpty  bool           `json:"ld_preload_non_empty,omitempty"`
+	LDPreloadContent   string         `json:"ld_preload_content,omitempty"`
+	HasDevKVM          bool           `json:"has_dev_kvm,omitempty"`
+	HasDevVbox         bool           `json:"has_dev_vbox,omitempty"`
+	HasDevTun          bool           `json:"has_dev_tun,omitempty"`
+	CPUFlagVirtCount   int            `json:"cpu_flag_virt_count,omitempty"`
+	DetectVirt         string         `json:"detect_virt,omitempty"`
+	LoadedVirtModules  []string       `json:"loaded_virt_modules,omitempty"`
+	PanelMarkers       []string       `json:"panel_markers,omitempty"`
 	GuestRootfsCounts  map[string]int `json:"guest_rootfs_counts,omitempty"`
-	ChildPIDNSCount    int           `json:"child_pid_ns_count,omitempty"`
+	ChildPIDNSCount    int            `json:"child_pid_ns_count,omitempty"`
 	ChildPIDNSInitProcs []NSGuestProc `json:"child_pid_ns_init_procs,omitempty"`
 	ContainerCLIHint   map[string]int `json:"container_cli_hint,omitempty"`
-	TopProcs           []ProcSample  `json:"top_procs,omitempty"`
-	SuspectProcs       []string      `json:"suspect_procs,omitempty"`
-	VisibleCPUSum      float64       `json:"visible_cpu_sum,omitempty"`
+	TopProcs           []ProcSample   `json:"top_procs,omitempty"`
+	SuspectProcs       []string       `json:"suspect_procs,omitempty"`
+	FakeKthreads       []string       `json:"fake_kthreads,omitempty"`
+	SuspiciousExes     []string       `json:"suspicious_exes,omitempty"`
+	TorProcSeen        bool           `json:"tor_proc_seen,omitempty"`
+	VisibleCPUSum      float64        `json:"visible_cpu_sum,omitempty"`
 	NetDevCounts       map[string]int `json:"net_dev_counts,omitempty"`
-	IPForward          bool          `json:"ip_forward,omitempty"`
-	DNATCount          int           `json:"dnat_count,omitempty"`
-	DNATSSHCount       int           `json:"dnat_ssh_count,omitempty"`
-	DNATRangeCount     int           `json:"dnat_range_count,omitempty"`
-	MasqCount          int           `json:"masq_count,omitempty"`
-	NATSampleLines     []string      `json:"nat_sample_lines,omitempty"`
-	TCPInUse           int           `json:"tcp_in_use,omitempty"`
-	TCPOrphan          int           `json:"tcp_orphan,omitempty"`
-	TCPTW              int           `json:"tcp_tw,omitempty"`
-	UDPInUse           int           `json:"udp_in_use,omitempty"`
-	ConntrackCount     int           `json:"conntrack_count,omitempty"`
-	SYNSentCount       int           `json:"syn_sent_count,omitempty"`
-	StratumConns       []string      `json:"stratum_conns,omitempty"`
-	PanelListenPorts   []int         `json:"panel_listen_ports,omitempty"`
+	InterfaceIPv4s     []InterfaceIP  `json:"interface_ipv4s,omitempty"`
+	IPForward          bool           `json:"ip_forward,omitempty"`
+	DNATCount          int            `json:"dnat_count,omitempty"`
+	DNATSSHCount       int            `json:"dnat_ssh_count,omitempty"`
+	DNATRangeCount     int            `json:"dnat_range_count,omitempty"`
+	MasqCount          int            `json:"masq_count,omitempty"`
+	NATSampleLines     []string       `json:"nat_sample_lines,omitempty"`
+	TCPInUse           int            `json:"tcp_in_use,omitempty"`
+	TCPOrphan          int            `json:"tcp_orphan,omitempty"`
+	TCPTW              int            `json:"tcp_tw,omitempty"`
+	UDPInUse           int            `json:"udp_in_use,omitempty"`
+	ConntrackCount     int            `json:"conntrack_count,omitempty"`
+	SYNSentCount       int            `json:"syn_sent_count,omitempty"`
+	OutSMTP25Targets   int            `json:"out_smtp25_targets,omitempty"`
+	OutSMTP25Conns     int            `json:"out_smtp25_conns,omitempty"`
+	OutBruteTargets    int            `json:"out_brute_targets,omitempty"`
+	OutBruteConns      int            `json:"out_brute_conns,omitempty"`
+	StratumConns       []string       `json:"stratum_conns,omitempty"`
+	PanelListenPorts   []int          `json:"panel_listen_ports,omitempty"`
+	TorListenPorts     []int          `json:"tor_listen_ports,omitempty"`
 }
 
 // AuditSummary is the compact per-VM summary stored at KV key sum:<service_id>.
@@ -199,13 +218,14 @@ type AuditSummary struct {
 	PlanID         string   `json:"plan_id,omitempty"`
 	PlanName       string   `json:"plan_name,omitempty"`
 	VirtType       string   `json:"virt_type,omitempty"`
+	ServiceStatus  string   `json:"service_status,omitempty"`
 	PowerState     string   `json:"power_state,omitempty"`
 	RiskScore      int      `json:"risk_score"`
 	Severity       string   `json:"severity"`
 	Categories     []string `json:"categories,omitempty"`
 	TopRuleTitle   string   `json:"top_rule_title,omitempty"`
 	FindingCount   int      `json:"finding_count"`
-	QGAStatus      string   `json:"qga_status"` // ok | offline | skipped_windows | skipped_stopped | skipped_lxc | error
+	QGAStatus      string   `json:"qga_status"` // ok | offline | exec_blocked | skipped_windows | skipped_stopped | skipped_lxc | skipped_host_gate | error
 	AvgCPUPct      float64  `json:"avg_cpu_pct"`
 	AvgNetOutMbps  float64  `json:"avg_net_out_mbps"`
 	AvgDiskIOMbps  float64  `json:"avg_disk_io_mbps"`

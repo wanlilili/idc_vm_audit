@@ -26,10 +26,25 @@ func hypervisorPrefixSigs() []string {
 func hypervisorBinSigs() []string {
 	return []string{
 		sigJoin("qemu-", "system"),
+		sigJoin("qemu-", "kvm"),
 		sigJoin("fire", "cracker"),
 		sigJoin("cloud-", "hypervisor"),
 		sigJoin("vbox", "headless"),
 		sigJoin("bhy", "ve"),
+		sigJoin("cros", "vm"),
+		sigJoin("lk", "vm"),
+		sigJoin("vmware-", "vmx"),
+		sigJoin("prl_vm_", "app"),
+		sigJoin("multi", "passd"),
+		sigJoin("virt-", "launcher"),
+		sigJoin("containerd-shim-", "kata-v2"),
+	}
+}
+
+func sysboxBinSigs() []string {
+	return []string{
+		sigJoin("sysbox-", "mgr"),
+		sigJoin("sysbox-", "fs"),
 	}
 }
 
@@ -42,6 +57,8 @@ func panelBinSigs() []string {
 		sigJoin("virt", "fusion"),
 		sigJoin("no", "kvm"),
 		sigJoin("oneclick", "virt"),
+		sigJoin("nova-", "compute"),
+		sigJoin("cloudstack-", "agent"),
 	}
 }
 
@@ -75,6 +92,22 @@ func minerBinSigs() []string {
 		sigJoin("eth", "miner"),
 		sigJoin("kdev", "tmpfsi"),
 		sigJoin("kin", "sing"),
+		sigJoin("rqi", "ner"),
+		sigJoin("qli-", "client"),
+		sigJoin("hell", "miner"),
+		sigJoin("verus-", "solver"),
+		sigJoin("cc", "miner"),
+		sigJoin("astro", "miner"),
+		sigJoin("dero", "luna"),
+		sigJoin("srb", "miner"),
+		sigJoin("srbminer-", "multi"),
+		sigJoin("teamred", "miner"),
+		sigJoin("nano", "miner"),
+		sigJoin("b", "miner"),
+		sigJoin("wild", "rig"),
+		sigJoin("crypto", "dredge"),
+		sigJoin("spectre-", "miner"),
+		sigJoin("tnn-", "miner"),
 	}
 }
 
@@ -85,6 +118,51 @@ func minerArgSigs() []string {
 		sigJoin("stratum+", "tcp"),
 		sigJoin("stratum+", "ssl"),
 		sigJoin("--algo=", "rx/"),
+		sigJoin("support", "xmr."),
+		sigJoin("hash", "vault."),
+		sigJoin("nano", "pool."),
+		sigJoin("hero", "miners."),
+		sigJoin("2", "miners."),
+		sigJoin("f2", "pool."),
+		sigJoin("luck", "pool."),
+		sigJoin("qubic.", "li"),
+		sigJoin("--rand", "omx-"),
+		sigJoin("--donate-", "level="),
+	}
+}
+
+func arpSpoofBinSigs() []string {
+	return []string{
+		sigJoin("arp", "spoof"),
+		sigJoin("etter", "cap"),
+		sigJoin("better", "cap"),
+		sigJoin("mac", "of"),
+		sigJoin("yer", "sinia"),
+	}
+}
+
+func ddosBinSigs() []string {
+	return []string{
+		sigJoin("mhd", "dos"),
+		sigJoin("db10", "00n"),
+		sigJoin("ufo", "net"),
+		sigJoin("slow", "loris"),
+		sigJoin("golden", "eye"),
+		sigJoin("xer", "xes"),
+	}
+}
+
+func rootkitModSigs() []string {
+	return []string{
+		sigJoin("diamor", "phine"),
+		sigJoin("rep", "tile"),
+		sigJoin("sute", "rusu"),
+		sigJoin("bd", "vl"),
+		sigJoin("beu", "rk"),
+		sigJoin("enye", "lkm"),
+		sigJoin("adore_", "ng"),
+		sigJoin("pus", "zek"),
+		sigJoin("ko", "vid"),
 	}
 }
 
@@ -110,35 +188,56 @@ func p2pBinSigs() []string {
 	}
 }
 
-// probeSuspectRegex builds a POSIX ERE filter for /proc/[0-9]*/cmdline.
-// Each branch wraps its first ASCII letter in a bracket class (e.g. [x]mrig) so
-// the grep pattern never matches its own literal text, and false-positive pruning
-// happens precisely in analyzer.go via executable basename/token boundary matching.
+// probeSuspectRegex builds a compact POSIX ERE filter for /proc/[0-9]*/cmdline.
+// Literal signatures are deduplicated by substring subsumption (so e.g. [b]miner
+// covers nbminer/srbminer and [e]ttercap covers bettercap without matching each
+// other's literal text), and each branch wraps its first ASCII letter in [x] so
+// the grep pattern never matches itself. Exact basename pruning happens in
+// analyzer.go.
 func probeSuspectRegex() string {
-	var parts []string
-	for _, s := range hypervisorBinSigs() {
-		parts = append(parts, ereSelfSafe(s))
+	var lits []string
+	lits = append(lits, hypervisorBinSigs()...)
+	lits = append(lits, sysboxBinSigs()...)
+	lits = append(lits, libvirtBinSigs()...)
+	lits = append(lits, panelBinSigs()...)
+	lits = append(lits, minerBinSigs()...)
+	lits = append(lits, arpSpoofBinSigs()...)
+	lits = append(lits, ddosBinSigs()...)
+	lits = append(lits, scannerBinSigs()...)
+	lits = append(lits, sigJoin("nm", "ap "))
+	lits = append(lits, p2pBinSigs()...)
+
+	// Sort shortest-first and drop literals already covered by a shorter branch.
+	for i := 0; i < len(lits); i++ {
+		for j := i + 1; j < len(lits); j++ {
+			if len(lits[j]) < len(lits[i]) {
+				lits[i], lits[j] = lits[j], lits[i]
+			}
+		}
 	}
-	for _, s := range libvirtBinSigs() {
-		parts = append(parts, ereSelfSafe(s))
+	var keptLits []string
+	for _, s := range lits {
+		ls := strings.ToLower(s)
+		covered := false
+		for _, k := range keptLits {
+			if strings.Contains(ls, strings.ToLower(k)) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			keptLits = append(keptLits, s)
+		}
 	}
-	for _, s := range panelBinSigs() {
-		parts = append(parts, ereSelfSafe(s))
-	}
-	for _, s := range minerBinSigs() {
+
+	parts := make([]string, 0, len(keptLits)+len(minerArgSigs())+1)
+	for _, s := range keptLits {
 		parts = append(parts, ereSelfSafe(s))
 	}
 	for _, s := range minerArgSigs() {
 		esc := strings.ReplaceAll(s, ".", `\.`)
 		esc = strings.ReplaceAll(esc, "+", `\+`)
 		parts = append(parts, ereSelfSafe(esc))
-	}
-	for _, s := range scannerBinSigs() {
-		parts = append(parts, ereSelfSafe(s))
-	}
-	parts = append(parts, ereSelfSafe(sigJoin("nm", "ap ")))
-	for _, s := range p2pBinSigs() {
-		parts = append(parts, ereSelfSafe(s))
 	}
 	parts = append(parts, ereSelfSafe(sigJoin("aria2c.*", "(--bt-|torrent|magnet:)")))
 	return strings.Join(parts, "|")

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/csv"
 	"fmt"
 	"sort"
 	"strconv"
@@ -16,6 +18,7 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 
 	var notice *sdk.Notice
 	var audit string
+	showExport := req.Action == "export_csv"
 
 	switch req.Action {
 	case "scan_fleet":
@@ -99,7 +102,7 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 		}
 		scope := strings.TrimSpace(req.Input["scope"])
 		switch scope {
-		case "all", "nested_virt", "containers", "resource_abuse":
+		case "all", "nested_virt", "containers", "resource_abuse", "network_abuse":
 		default:
 			scope = "nested_virt"
 		}
@@ -227,11 +230,16 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 		activeTab = "risks"
 	case "filter_all":
 		activeTab = "all"
+	case "export_csv":
+		showExport = true
+		notice = &sdk.Notice{Tone: "info", Text: "已生成 CSV 报表，可一键复制"}
+	case "close_export":
+		showExport = false
 	case "refresh":
 		// Clean redraw after async progress completion.
 	}
 
-	blocks := buildAdminPageBlocks(req, cfg, activeTab, inspectID)
+	blocks := buildAdminPageBlocks(req, cfg, activeTab, inspectID, showExport)
 	return &sdk.Response{
 		Blocks: blocks,
 		Notice: notice,
@@ -239,7 +247,7 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 	}
 }
 
-func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID string) []sdk.Block {
+func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID string, showExport bool) []sdk.Block {
 	services, _ := listAllLiveServices()
 	allSummaries, _ := LoadAllSummaries()
 	summaries := FilterSummariesInScope(allSummaries, services, cfg)
@@ -353,9 +361,36 @@ func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID s
 			{Label: "立即全量巡检", Action: "scan_fleet", Values: map[string]string{"mode": "all", "tab": activeTab}, Style: "primary"},
 			{Label: "快速复检高危与未检", Action: "scan_fleet", Values: map[string]string{"mode": "risky", "tab": activeTab}, Style: "secondary"},
 			{Label: "同步定时计划", Action: "sync_schedule", Values: map[string]string{"tab": activeTab}, Style: "secondary"},
+			{Label: "导出 CSV 报表", Action: "export_csv", Values: map[string]string{"tab": activeTab}, Style: "ghost", Nav: true},
 			{Label: "测试告警推送", Action: "test_alert", Values: map[string]string{"tab": activeTab}, Style: "ghost"},
 		},
 	})
+
+	// 3b. Optional CSV export snippet
+	if showExport {
+		blocks = append(blocks, sdk.Block{
+			Type: "code",
+			Code: &sdk.CodeBlockSpec{
+				Title:     fmt.Sprintf("审计汇总报表 CSV（共 %d 条）", len(summaries)),
+				Filename:  "vm-audit-report.csv",
+				Language:  "csv",
+				Code:      buildAuditCSV(summaries),
+				CopyLabel: "复制 CSV",
+				MaxLines:  16,
+			},
+		}, sdk.Block{
+			Type: "actions",
+			Buttons: []sdk.Button{
+				{Label: "收起报表", Action: "close_export", Values: map[string]string{"tab": activeTab}, Style: "ghost", Nav: true},
+			},
+		})
+	}
+
+	// 3c. Multi-node posture breakdown when >= 2 distinct nodes exist in scope
+	nodeOpts, nodeBlock := buildNodePosture(services, sumByID, cfg)
+	if nodeBlock != nil {
+		blocks = append(blocks, *nodeBlock)
+	}
 
 	// 4. Optional inline forensic detail panel
 	if inspectID != "" {
@@ -373,14 +408,14 @@ func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID s
 			Label:  "风险看板",
 			Badge:  riskBadge,
 			Lazy:   false,
-			Blocks: buildRisksTabBlocks(summaries, req.Input),
+			Blocks: buildRisksTabBlocks(summaries, nodeOpts, req.Input),
 		},
 		{
 			ID:     "all",
 			Label:  "全部实例巡检台",
 			Badge:  strconv.Itoa(inScopeTotal),
 			Lazy:   false,
-			Blocks: buildAllServicesTabBlocks(services, sumByID, cfg, req.Input),
+			Blocks: buildAllServicesTabBlocks(services, sumByID, nodeOpts, cfg, req.Input),
 		},
 		{
 			ID:     "incidents",
@@ -532,37 +567,44 @@ func buildInspectDetailBlocks(serviceID, activeTab string) []sdk.Block {
 	return out
 }
 
-func buildRisksTabBlocks(summaries []AuditSummary, input map[string]string) []sdk.Block {
+func buildRisksTabBlocks(summaries []AuditSummary, nodeOpts []sdk.SelectOption, input map[string]string) []sdk.Block {
 	minLevel := firstNonEmpty(input["min_level"], "low")
 	catFilter := strings.TrimSpace(input["category"])
+	nodeFilter := strings.TrimSpace(input["node_id"])
 	query := strings.ToLower(strings.TrimSpace(input["q"]))
 
+	fields := []sdk.FormField{
+		{Key: "q", Label: "搜索", Type: "text", Value: input["q"], Placeholder: "主机名 / IP / 客户邮箱 / 节点"},
+		{
+			Key: "min_level", Label: "最低风险", Type: "select", Value: minLevel,
+			Options: []sdk.SelectOption{
+				{Value: "critical", Label: "仅严重 (≥80)"},
+				{Value: "high", Label: "高危及以上 (≥60)"},
+				{Value: "medium", Label: "中危及以上 (≥35)"},
+				{Value: "low", Label: "全部有风险 (≥15)"},
+			},
+		},
+		{
+			Key: "category", Label: "风险类别", Type: "select", Value: catFilter,
+			Options: []sdk.SelectOption{
+				{Value: "", Label: "全部类别"},
+				{Value: CatNestedVirt, Label: "二次虚拟化"},
+				{Value: CatCryptoMining, Label: "恶意挖矿"},
+				{Value: CatNetworkAbuse, Label: "网络滥用"},
+				{Value: CatResourceAbuse, Label: "资源异常"},
+				{Value: CatQGAEvasion, Label: "QGA/对抗"},
+			},
+		},
+	}
+	if len(nodeOpts) > 1 {
+		fields = append(fields, sdk.FormField{
+			Key: "node_id", Label: "节点", Type: "select", Value: nodeFilter, Options: nodeOpts,
+		})
+	}
 	blocks := []sdk.Block{
 		{
-			Type: "form",
-			Fields: []sdk.FormField{
-				{Key: "q", Label: "搜索", Type: "text", Value: input["q"], Placeholder: "主机名 / IP / 客户邮箱 / 节点"},
-				{
-					Key: "min_level", Label: "最低风险", Type: "select", Value: minLevel,
-					Options: []sdk.SelectOption{
-						{Value: "critical", Label: "仅严重 (≥80)"},
-						{Value: "high", Label: "高危及以上 (≥60)"},
-						{Value: "medium", Label: "中危及以上 (≥35)"},
-						{Value: "low", Label: "全部有风险 (≥15)"},
-					},
-				},
-				{
-					Key: "category", Label: "风险类别", Type: "select", Value: catFilter,
-					Options: []sdk.SelectOption{
-						{Value: "", Label: "全部类别"},
-						{Value: CatNestedVirt, Label: "二次虚拟化"},
-						{Value: CatCryptoMining, Label: "恶意挖矿"},
-						{Value: CatNetworkAbuse, Label: "网络滥用"},
-						{Value: CatResourceAbuse, Label: "资源异常"},
-						{Value: CatQGAEvasion, Label: "QGA/对抗"},
-					},
-				},
-			},
+			Type:   "form",
+			Fields: fields,
 			Submit: &sdk.Button{Label: "筛选", Action: "filter_risks", Values: map[string]string{"tab": "risks"}, Style: "secondary"},
 		},
 	}
@@ -573,6 +615,9 @@ func buildRisksTabBlocks(summaries []AuditSummary, input map[string]string) []sd
 			continue
 		}
 		if catFilter != "" && !containsString(sm.Categories, catFilter) {
+			continue
+		}
+		if nodeFilter != "" && sm.NodeID != nodeFilter {
 			continue
 		}
 		if query != "" {
@@ -627,14 +672,21 @@ func buildRisksTabBlocks(summaries []AuditSummary, input map[string]string) []sd
 	return blocks
 }
 
-func buildAllServicesTabBlocks(services []sdk.Service, sumByID map[string]AuditSummary, cfg Settings, input map[string]string) []sdk.Block {
+func buildAllServicesTabBlocks(services []sdk.Service, sumByID map[string]AuditSummary, nodeOpts []sdk.SelectOption, cfg Settings, input map[string]string) []sdk.Block {
 	query := strings.ToLower(strings.TrimSpace(input["all_q"]))
+	nodeFilter := strings.TrimSpace(input["all_node_id"])
+	fields := []sdk.FormField{
+		{Key: "all_q", Label: "检索", Type: "text", Value: input["all_q"], Placeholder: "主机名 / IP / 客户邮箱 / 节点"},
+	}
+	if len(nodeOpts) > 1 {
+		fields = append(fields, sdk.FormField{
+			Key: "all_node_id", Label: "节点", Type: "select", Value: nodeFilter, Options: nodeOpts,
+		})
+	}
 	blocks := []sdk.Block{
 		{
-			Type: "form",
-			Fields: []sdk.FormField{
-				{Key: "all_q", Label: "检索", Type: "text", Value: input["all_q"], Placeholder: "主机名 / IP / 客户邮箱 / 节点"},
-			},
+			Type:   "form",
+			Fields: fields,
 			Submit: &sdk.Button{Label: "搜索", Action: "filter_all", Values: map[string]string{"tab": "all"}, Style: "secondary"},
 		},
 	}
@@ -644,6 +696,9 @@ func buildAllServicesTabBlocks(services []sdk.Service, sumByID map[string]AuditS
 	for i := range services {
 		svc := services[i]
 		if !cfg.InScope(&svc) {
+			continue
+		}
+		if nodeFilter != "" && svc.Node.ID != nodeFilter {
 			continue
 		}
 		if query != "" {
@@ -829,6 +884,7 @@ func buildWhitelistsTabBlocks(whitelists []WhitelistEntry, cfg Settings, stats F
 								Options: []sdk.SelectOption{
 									{Value: "nested_virt", Label: "仅二次虚拟化（保留挖矿/扫描/资源监测）"},
 									{Value: "containers", Label: "仅容器密度与 NAT 转发"},
+									{Value: "network_abuse", Label: "仅网络行为（P2P/Tor/连接数，保留偷IP与DDoS）"},
 									{Value: "resource_abuse", Label: "仅 CPU/带宽/IO 持续高占用"},
 									{Value: "all", Label: "全部风险项"},
 								},
@@ -896,6 +952,7 @@ func whitelistModalButton(serviceID, hostname, tab, label string) sdk.Button {
 					Options: []sdk.SelectOption{
 						{Value: "nested_virt", Label: "仅二次虚拟化"},
 						{Value: "containers", Label: "仅容器/NAT 规则"},
+						{Value: "network_abuse", Label: "仅网络行为(P2P/Tor/连接数)"},
 						{Value: "resource_abuse", Label: "仅持续资源高占用"},
 						{Value: "all", Label: "全部风险项"},
 					},
@@ -924,6 +981,8 @@ func whitelistScopeLabel(scope string) string {
 		return "二次虚拟化"
 	case "containers":
 		return "容器/NAT 规则"
+	case "network_abuse":
+		return "网络行为(P2P/Tor)"
 	case "resource_abuse":
 		return "资源高占用"
 	default:
@@ -954,6 +1013,8 @@ func qgaStatusLabel(st string) string {
 	switch st {
 	case "ok":
 		return "在线"
+	case "exec_blocked":
+		return "封禁exec"
 	case "offline":
 		return "失联"
 	case "skipped_windows":
@@ -962,6 +1023,8 @@ func qgaStatusLabel(st string) string {
 		return "跳过(已关机)"
 	case "skipped_lxc":
 		return "LXC模式"
+	case "skipped_host_gate":
+		return "跳过(宿主门控)"
 	default:
 		return firstNonEmpty(st, "-")
 	}
@@ -971,11 +1034,126 @@ func qgaStatusTone(st string) string {
 	switch st {
 	case "ok":
 		return "success"
-	case "offline":
+	case "offline", "exec_blocked":
 		return "danger"
 	default:
 		return "neutral"
 	}
+}
+
+type nodeAgg struct {
+	ID      string
+	Name    string
+	Total   int
+	Audited int
+	Crit    int
+	High    int
+	Med     int
+	QGAOff  int
+}
+
+func buildNodePosture(services []sdk.Service, sumByID map[string]AuditSummary, cfg Settings) ([]sdk.SelectOption, *sdk.Block) {
+	byID := map[string]*nodeAgg{}
+	for i := range services {
+		svc := &services[i]
+		if !cfg.InScope(svc) || svc.Node.ID == "" {
+			continue
+		}
+		agg := byID[svc.Node.ID]
+		if agg == nil {
+			agg = &nodeAgg{ID: svc.Node.ID, Name: firstNonEmpty(svc.Node.Name, svc.Node.ID)}
+			byID[svc.Node.ID] = agg
+		}
+		agg.Total++
+		if sm, ok := sumByID[svc.ID]; ok {
+			agg.Audited++
+			switch sm.Severity {
+			case SevCritical:
+				agg.Crit++
+			case SevHigh:
+				agg.High++
+			case SevMedium:
+				agg.Med++
+			}
+			if sm.QGAStatus == "offline" || sm.QGAStatus == "exec_blocked" {
+				agg.QGAOff++
+			}
+		}
+	}
+	list := make([]*nodeAgg, 0, len(byID))
+	for _, a := range byID {
+		list = append(list, a)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+
+	opts := []sdk.SelectOption{{Value: "", Label: "全部节点"}}
+	for _, a := range list {
+		opts = append(opts, sdk.SelectOption{Value: a.ID, Label: a.Name})
+	}
+	if len(list) < 2 {
+		return opts, nil
+	}
+	rows := make([]sdk.Row, 0, len(list))
+	for _, a := range list {
+		critHigh := a.Crit + a.High
+		rows = append(rows, sdk.Row{
+			Cells: []sdk.Cell{
+				{Text: a.Name, Mono: true},
+				{Text: fmt.Sprintf("%d / %d", a.Audited, a.Total), Mono: true},
+				{Text: strconv.Itoa(critHigh), Tone: toneIfPos(critHigh, "danger", "success"), Mono: true},
+				{Text: strconv.Itoa(a.Med), Tone: toneIfPos(a.Med, "warning", "neutral"), Mono: true},
+				{Text: strconv.Itoa(a.QGAOff), Tone: toneIfPos(a.QGAOff, "danger", "success"), Mono: true},
+			},
+		})
+	}
+	blk := &sdk.Block{
+		Type:    "table",
+		Title:   "各节点安全态势分布",
+		Columns: []string{"节点", "已审计 / 总数", "严重 / 高危", "中危", "QGA 失联/封禁"},
+		Rows:    rows,
+	}
+	return opts, blk
+}
+
+func csvSafeCell(s string) string {
+	t := strings.TrimLeft(s, " ")
+	if t != "" {
+		switch t[0] {
+		case '=', '+', '-', '@', '\t', '\r':
+			return "'" + s
+		}
+	}
+	return s
+}
+
+func buildAuditCSV(sums []AuditSummary) string {
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	_ = w.Write([]string{"service_id", "hostname", "vmid", "node", "ipv4", "user_email", "plan", "risk_score", "severity", "qga_status", "avg_cpu_pct", "avg_net_out_mbps", "avg_disk_io_mbps", "categories", "top_rule", "whitelisted", "acknowledged", "scanned_at"})
+	for _, sm := range sums {
+		_ = w.Write([]string{
+			csvSafeCell(sm.ServiceID),
+			csvSafeCell(sm.Hostname),
+			strconv.Itoa(int(sm.VMID)),
+			csvSafeCell(sm.NodeName),
+			csvSafeCell(sm.IPv4),
+			csvSafeCell(sm.UserEmail),
+			csvSafeCell(sm.PlanName),
+			strconv.Itoa(sm.RiskScore),
+			csvSafeCell(severityLabelZH(sm.Severity)),
+			csvSafeCell(qgaStatusLabel(sm.QGAStatus)),
+			fmt.Sprintf("%.1f", sm.AvgCPUPct),
+			fmt.Sprintf("%.1f", sm.AvgNetOutMbps),
+			fmt.Sprintf("%.1f", sm.AvgDiskIOMbps),
+			csvSafeCell(strings.Join(sm.Categories, "|")),
+			csvSafeCell(sm.TopRuleTitle),
+			strconv.FormatBool(sm.Whitelisted),
+			strconv.FormatBool(sm.Acknowledged),
+			csvSafeCell(sm.ScannedAt),
+		})
+	}
+	w.Flush()
+	return buf.String()
 }
 
 func formatCategoryList(cats []string) string {

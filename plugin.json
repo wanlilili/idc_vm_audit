@@ -1,9 +1,9 @@
 {
   "id": "idc_vm_audit",
   "name": "PVE 虚拟机安全审计",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "author": "wanlilili",
-  "description": "管理员专用的 PVE 虚拟机安全与合规审计中心：基于 QGA 客机只读探针与 PVE RRD 指标交叉印证，识别二次虚拟化售卖（KVM 套娃、PVE/Virtualizor/魔方等面板、LXC/Docker 批量 NAT 小鸡）、恶意挖矿、发包扫描及 CPU/IO/带宽异常占用，支持定时巡检、白名单豁免、运维告警与一键关机止损。",
+  "description": "管理员专用的 PVE 虚拟机安全与合规审计中心：基于 QGA 单次只读探针与 PVE 1h RRD 指标交叉印证，覆盖二次虚拟化/面板/容器运行时、恶意挖矿与无文件/伪内核线程/LKM Rootkit/UID0 后门、L2 IP 劫持/ARP 欺骗、25 端口发信/出向爆破/DDoS/UDP 洪水/Tor 中继、持续资源过载及 QGA 封禁逃逸，支持全生命周期事件联动、多节点态势、细粒度白名单与 CSV 导出。",
   "abi": 1,
   "entry": "plugin.wasm",
   "permissions": [
@@ -23,6 +23,10 @@
     "plugin.upgraded",
     "schedule.triggered",
     "service.provisioned",
+    "service.reinstalled",
+    "service.migrated",
+    "service.suspended",
+    "service.unsuspended",
     "service.terminated",
     "job.completed",
     "job.failed"
@@ -59,6 +63,12 @@
       "scope": "admin",
       "methods": ["POST"],
       "rate_limit": 30
+    },
+    {
+      "name": "export",
+      "scope": "admin",
+      "methods": ["GET"],
+      "rate_limit": 60
     }
   ],
   "config": [
@@ -145,6 +155,13 @@
       "type": "bool",
       "default": "true",
       "help": "开启后识别 qbittorrent-nox、transmission-daemon、deluged、rtorrent 等 P2P 进程。"
+    },
+    {
+      "key": "flag_tor",
+      "label": "检测 Tor 中继/出口节点进程",
+      "type": "bool",
+      "default": "true",
+      "help": "开启后识别运行且监听 ORPort/DirPort 或高并发连接的 Tor 中继/出口进程。"
     },
     {
       "key": "alert_channel",

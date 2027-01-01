@@ -7,9 +7,10 @@ import (
 	"strings"
 )
 
-// BuildGuestProbeScript returns a single read-only POSIX /bin/sh command (<4 KiB)
+// BuildGuestProbeScript returns a single read-only POSIX /bin/sh command (<8 KiB)
 // that collects hypervisor/nesting, reselling panel, PID-namespace guest init/sshd,
-// process/miner/scanner, network/DNAT, and socket/conntrack telemetry in one QGA call.
+// process/miner/scanner/ddos/arp-spoof, /proc/<pid>/exe fileless & fake-kthread,
+// interface IPv4s, NAT/DNAT, and socket/outbound-port telemetry in one QGA call.
 func BuildGuestProbeScript() string {
 	preload := ldPreloadPath()
 	suspectRe := probeSuspectRegex()
@@ -20,6 +21,9 @@ uname -srm 2>/dev/null
 cat /proc/uptime 2>/dev/null
 cat /proc/loadavg 2>/dev/null
 echo "NPROC=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"
+p_cnt=0; for _p in /proc/[0-9]*; do [ -d "$_p" ] && p_cnt=$((p_cnt+1)); done
+echo "PROCCNT=$p_cnt"
+awk -F: '$3==0 && $1!="root" && $1!="toor"{print "UID0=" $1}' /etc/passwd 2>/dev/null | head -n 5
 if [ -s %s ]; then
   echo "LDPRELOAD=NONEMPTY"
   head -n 5 %s 2>/dev/null
@@ -33,9 +37,9 @@ echo "===SEC:VIRT==="
 echo "CPU_VIRT=$(grep -cE '(vmx|svm)' /proc/cpuinfo 2>/dev/null || echo 0)"
 echo "DETECT_VIRT=$(systemd-detect-virt 2>/dev/null || echo unknown)"
 echo "===SEC:MODS==="
-grep -E '^(kvm|kvm_intel|kvm_amd|vboxdrv|vboxnetflt|vmmon|xen|vfio|vhost_net|vhost_vsock)([[:space:]]|$)' /proc/modules 2>/dev/null | head -n 30
+awk '{print $1}' /proc/modules 2>/dev/null | head -n 160
 echo "===SEC:PANELS==="
-for p in /etc/pve /usr/local/virtualizor /usr/local/solusvm /opt/virtfusion /home/nokvm /root/oneclickvirt /etc/oneclickvirt; do
+for p in /etc/pve /usr/local/virtualizor /usr/local/solusvm /opt/virtfusion /home/nokvm /root/oneclickvirt /etc/oneclickvirt /home/zjmf /usr/local/zjmf /etc/zjmf /srv/webvirtcloud /var/www/webvirtcloud /etc/nova/nova.conf /usr/local/zstack; do
   [ -e "$p" ] && echo "PANEL=$p"
 done
 for d in /var/lib/lxc /var/lib/incus/containers /var/snap/lxd/common/lxd/containers /var/lib/lxd/containers /var/lib/libvirt/images; do
@@ -65,48 +69,58 @@ fi
 [ -d /var/lib/docker/containers ] && echo "CLIDIR=docker:$(ls -1A /var/lib/docker/containers 2>/dev/null | wc -l)"
 [ -d /var/lib/containers/storage/overlay-containers ] && echo "CLIDIR=podman:$(ls -1A /var/lib/containers/storage/overlay-containers 2>/dev/null | wc -l)"
 [ -d /var/lib/containerd/io.containerd.runtime.v2.task ] && echo "CLIDIR=containerd:$(ls -1A /var/lib/containerd/io.containerd.runtime.v2.task 2>/dev/null | wc -l)"
+echo "===SEC:EXE==="
+for p in /proc/[0-9]*; do
+pid=${p#/proc/}
+[ "$pid" = "$SELF_PID" ] && continue
+comm=$(cat "$p/comm" 2>/dev/null) || continue
+[ "$comm" = "tor" ] && echo "TORPROC=$pid"
+exe=$(readlink "$p/exe" 2>/dev/null) || continue
+[ -n "$exe" ] || continue
+case "$comm" in "[kworker"*|"[ksoftirqd"*|"[kswapd"*|"[migration"*|"[rcu_"*|kthreadd*|kdevtmpfs*) echo "KFAKE=$pid|$comm|$exe";; esac
+case "$exe" in
+/tmp/*" (deleted)"|/var/tmp/*" (deleted)"|/dev/shm/*" (deleted)"|/run/*" (deleted)"|/root/*" (deleted)"|/home/*" (deleted)") echo "DELEXE=$pid|$comm|$exe";;
+/dev/shm/*|/run/shm/*|/tmp/.*|/var/tmp/.*) echo "SHMEXE=$pid|$comm|$exe";;
+esac
+done | head -n 40
 echo "===SEC:PROCS==="
 ps_out=$(ps -eo pid,ppid,pcpu,pmem,comm,args --sort=-pcpu 2>/dev/null || ps -eo pid,ppid,pcpu,pmem,comm,args 2>/dev/null)
 if [ -n "$ps_out" ]; then
-  printf '%%s\n' "$ps_out" | awk -v sp="$SELF_PID" 'NR>1 && $1!=sp && $2!=sp && index($0,"===SEC:")==0 && index($0,"LDPRELOAD=")==0 { pid=$1; pcpu=$3; pmem=$4; comm=$5; $1=""; $2=""; $3=""; $4=""; $5=""; sub(/^[[:space:]]+/, ""); print pid, pcpu, pmem, comm, $0 }' | head -n 35 | cut -c1-240
+printf '%%s\n' "$ps_out" | awk -v sp="$SELF_PID" 'NR>1&&$1!=sp&&$2!=sp&&index($0,"===SEC:")==0&&index($0,"LDPRELOAD=")==0{p=$1;c=$3;m=$4;k=$5;$1=$2=$3=$4=$5="";sub(/^[[:space:]]+/,"");print p,c,m,k,$0}' | head -n 35 | cut -c1-240
 else
-  for p in /proc/[0-9]*; do
-    pid=${p#/proc/}
-    [ "$pid" = "$SELF_PID" ] && continue
-    comm=$(cat "$p/comm" 2>/dev/null) || continue
-    args=$(tr '\0\r\n' '   ' 2>/dev/null < "$p/cmdline" | cut -c1-180)
-    case "$args" in *"===SEC:"*|*"LDPRELOAD="*) continue ;; esac
-    echo "$pid 0.0 0.0 $comm $args"
-  done | head -n 40
+for p in /proc/[0-9]*; do
+pid=${p#/proc/}
+[ "$pid" = "$SELF_PID" ] && continue
+comm=$(cat "$p/comm" 2>/dev/null) || continue
+args=$(tr '\0\r\n' '   ' 2>/dev/null < "$p/cmdline" | cut -c1-180)
+case "$args" in *"===SEC:"*|*"LDPRELOAD="*) continue;; esac
+echo "$pid 0.0 0.0 $comm $args"
+done | head -n 40
 fi
 echo "---SUSPECT---"
 for p in /proc/[0-9]*; do
-  pid=${p#/proc/}
-  [ "$pid" = "$SELF_PID" ] && continue
-  args=$(tr '\0\r\n' '   ' 2>/dev/null < "$p/cmdline" | cut -c1-260)
-  [ -n "$args" ] || continue
-  case "$args" in *"===SEC:"*|*"LDPRELOAD="*) continue ;; esac
-  printf '%%s\n' "$args" | grep -iqE '%s' && echo "$pid $args"
+pid=${p#/proc/}
+[ "$pid" = "$SELF_PID" ] && continue
+args=$(tr '\0\r\n' '   ' 2>/dev/null < "$p/cmdline" | cut -c1-260)
+[ -n "$args" ] || continue
+case "$args" in *"===SEC:"*|*"LDPRELOAD="*) continue;; esac
+printf '%%s\n' "$args" | grep -iqE '%s' && echo "$pid $args"
 done | head -n 30
 echo "===SEC:NETDEV==="
-for d in /sys/class/net/*; do
-  [ -e "$d" ] && basename "$d"
-done 2>/dev/null | head -n 200
+for d in /sys/class/net/*; do [ -e "$d" ] && basename "$d"; done 2>/dev/null | head -n 200
+ip_cmd=$(command -v ip 2>/dev/null || ([ -x /sbin/ip ] && echo /sbin/ip) || true)
+[ -n "$ip_cmd" ] && "$ip_cmd" -4 -o addr show 2>/dev/null | awk '{sub(/@.*/,"",$2);split($4,a,"/");if(a[1]!="")print "IFADDR="$2"|"a[1]}' | head -n 40
 echo "===SEC:NAT==="
 echo "IPFWD=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
-if command -v iptables >/dev/null 2>&1; then
-  iptables -t nat -S PREROUTING 2>/dev/null | head -n 80
-  iptables -t nat -S POSTROUTING 2>/dev/null | grep -i MASQUERADE | head -n 30
-fi
-if command -v nft >/dev/null 2>&1; then
-  nft list ruleset 2>/dev/null | grep -iE 'dnat|masq' | head -n 80
-fi
+command -v iptables >/dev/null 2>&1 && { iptables -t nat -S PREROUTING 2>/dev/null | head -n 80; iptables -t nat -S POSTROUTING 2>/dev/null | grep -i MASQUERADE | head -n 30; }
+command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -iE 'dnat|masq' | head -n 80
 echo "===SEC:SOCK==="
 cat /proc/net/sockstat 2>/dev/null | head -n 10
 echo "CONNTRACK=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)"
-echo "SYNSENT=$(awk 'NR>1 && $4=="02"{c++} END{print c+0}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)"
-awk 'NR>1 && $4=="01"{split($3,a,":"); p=toupper(a[2]); if(p=="0D05"||p=="115C"||p=="15B3"||p=="1E61"||p=="386C"||p=="3861") print "STRATUM=" $3}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -n 20
-awk 'NR>1 && $4=="0A"{split($2,a,":"); p=toupper(a[2]); if(p=="1F46"||p=="0FD2"||p=="0FD3"||p=="0FD4"||p=="0FD5"||p=="0FF2"||p=="0FF3"||p=="0FF4"||p=="0FF5") print "PANELPORT=" p}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u | head -n 20
+awk 'NR==1{next}
+$4=="0A"{split($2,la,":");lp=toupper(la[2]);listen[lp]=1;if(lp=="1F46"||lp=="0FD2"||lp=="0FD3"||lp=="0FD4"||lp=="0FD5"||lp=="0FF2"||lp=="0FF3"||lp=="0FF4"||lp=="0FF5")pp[lp]=1;if(lp=="2329"||lp=="2346")tp[lp]=1;next}
+$4=="01"||$4=="02"{if($4=="02")syn++;split($2,la,":");split($3,ra,":");lp=toupper(la[2]);rip=toupper(ra[1]);rp=toupper(ra[2]);if(rip=="0100007F"||rip=="00000000"||rip=="00000000000000000000000001000000")next;n++;slp[n]=lp;srip[n]=rip;srp[n]=rp}
+END{print "SYNSENT=" syn+0;for(p in pp)print "PANELPORT=" p;for(p in tp)print "TORPORT=" p;sc=0;smc=0;brc=0;for(i=1;i<=n;i++){if(slp[i] in listen)continue;rp=srp[i];rip=srip[i];if((rp=="0D05"||rp=="115C"||rp=="15B3"||rp=="1E61"||rp=="386C"||rp=="3861")&&sc<15){print "STRATUM=" rip ":" rp;sc++}if(rp=="0019"){smc++;smip[rip]=1}if(rp=="0016"||rp=="0017"||rp=="01BD"||rp=="0D3D"||rp=="170D"){brc++;brip[rip]=1}}smi=0;for(k in smip)smi++;bri=0;for(k in brip)bri++;if(smc>0)print "OUT_SMTP25=" smi "|" smc;if(brc>0)print "OUT_BRUTE=" bri "|" brc}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
 echo "===SEC:END==="`, preload, preload, suspectRe)
 	return strings.ReplaceAll(script, "\r\n", "\n")
 }
@@ -153,6 +167,15 @@ func ParseGuestProbe(stdout string) (*GuestProbeSnapshot, error) {
 		case strings.HasPrefix(t, "NPROC="):
 			if n, err := strconv.Atoi(strings.TrimPrefix(t, "NPROC=")); err == nil && n > 0 {
 				snap.CPUCores = n
+			}
+		case strings.HasPrefix(t, "PROCCNT="):
+			if n, err := strconv.Atoi(strings.TrimPrefix(t, "PROCCNT=")); err == nil && n >= 0 {
+				snap.ProcCount = n
+			}
+		case strings.HasPrefix(t, "UID0="):
+			u := strings.TrimSpace(strings.TrimPrefix(t, "UID0="))
+			if u != "" && u != "root" && u != "toor" && len(snap.ExtraUID0Users) < 10 {
+				snap.ExtraUID0Users = append(snap.ExtraUID0Users, u)
 			}
 		case t == "LDPRELOAD=NONEMPTY":
 			snap.LDPreloadNonEmpty = true
@@ -248,6 +271,27 @@ func ParseGuestProbe(stdout string) (*GuestProbeSnapshot, error) {
 		snap.ChildPIDNSCount = len(nsSeen)
 	}
 
+	// EXE (fileless /dev/shm, unlinked temp exe, fake kernel threads, tor daemon)
+	for _, line := range sections["EXE"] {
+		t := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(t, "TORPROC="):
+			snap.TorProcSeen = true
+		case strings.HasPrefix(t, "KFAKE="):
+			if len(snap.FakeKthreads) < 15 {
+				snap.FakeKthreads = append(snap.FakeKthreads, clipRunes(strings.TrimPrefix(t, "KFAKE="), 180))
+			}
+		case strings.HasPrefix(t, "SHMEXE="):
+			if len(snap.SuspiciousExes) < 20 {
+				snap.SuspiciousExes = append(snap.SuspiciousExes, clipRunes("shm:"+strings.TrimPrefix(t, "SHMEXE="), 180))
+			}
+		case strings.HasPrefix(t, "DELEXE="):
+			if len(snap.SuspiciousExes) < 20 {
+				snap.SuspiciousExes = append(snap.SuspiciousExes, clipRunes("del:"+strings.TrimPrefix(t, "DELEXE="), 180))
+			}
+		}
+	}
+
 	// PROCS
 	inSuspect := false
 	for _, line := range sections["PROCS"] {
@@ -299,6 +343,16 @@ func ParseGuestProbe(stdout string) (*GuestProbeSnapshot, error) {
 	for _, line := range sections["NETDEV"] {
 		name := strings.TrimSpace(line)
 		if name == "" {
+			continue
+		}
+		if strings.HasPrefix(name, "IFADDR=") {
+			parts := strings.SplitN(strings.TrimPrefix(name, "IFADDR="), "|", 2)
+			if len(parts) == 2 && parts[0] != "" && parts[1] != "" && len(snap.InterfaceIPv4s) < 40 {
+				snap.InterfaceIPv4s = append(snap.InterfaceIPv4s, InterfaceIP{
+					Name: strings.TrimSpace(parts[0]),
+					IP:   strings.TrimSpace(parts[1]),
+				})
+			}
 			continue
 		}
 		for _, pfx := range netPrefixes {
@@ -374,6 +428,23 @@ func ParseGuestProbe(stdout string) (*GuestProbeSnapshot, error) {
 			if p, err := strconv.ParseInt(hexPort, 16, 32); err == nil {
 				snap.PanelListenPorts = append(snap.PanelListenPorts, int(p))
 			}
+		case strings.HasPrefix(t, "TORPORT="):
+			hexPort := strings.TrimPrefix(t, "TORPORT=")
+			if p, err := strconv.ParseInt(hexPort, 16, 32); err == nil {
+				snap.TorListenPorts = append(snap.TorListenPorts, int(p))
+			}
+		case strings.HasPrefix(t, "OUT_SMTP25="):
+			parts := strings.SplitN(strings.TrimPrefix(t, "OUT_SMTP25="), "|", 2)
+			if len(parts) == 2 {
+				snap.OutSMTP25Targets, _ = strconv.Atoi(parts[0])
+				snap.OutSMTP25Conns, _ = strconv.Atoi(parts[1])
+			}
+		case strings.HasPrefix(t, "OUT_BRUTE="):
+			parts := strings.SplitN(strings.TrimPrefix(t, "OUT_BRUTE="), "|", 2)
+			if len(parts) == 2 {
+				snap.OutBruteTargets, _ = strconv.Atoi(parts[0])
+				snap.OutBruteConns, _ = strconv.Atoi(parts[1])
+			}
 		}
 	}
 	return snap, nil
@@ -395,10 +466,21 @@ func FormatProbeSummary(rep *AuditReport) string {
 		fmt.Fprintf(&b, "QGA Error: %s\n", rep.QGAError)
 	}
 	if s := rep.ProbeSnapshot; s != nil {
-		fmt.Fprintf(&b, "Guest: %s | Load=%.2f/%.2f/%.2f | Cores=%d | Virt=%s | /dev/kvm=%v | IPFWD=%v\n",
-			firstNonEmpty(s.Uname, "linux"), s.Load1, s.Load5, s.Load15, s.CPUCores, s.DetectVirt, s.HasDevKVM, s.IPForward)
-		fmt.Fprintf(&b, "Isolation: child_pid_ns=%d | ns_init_procs=%d | dnat=%d (ssh=%d) | syn_sent=%d | tcp_inuse=%d | conntrack=%d\n",
-			s.ChildPIDNSCount, len(s.ChildPIDNSInitProcs), s.DNATCount, s.DNATSSHCount, s.SYNSentCount, s.TCPInUse, s.ConntrackCount)
+		fmt.Fprintf(&b, "Guest: %s | Load=%.2f/%.2f/%.2f | Cores=%d | Procs=%d | Virt=%s | /dev/kvm=%v | IPFWD=%v\n",
+			firstNonEmpty(s.Uname, "linux"), s.Load1, s.Load5, s.Load15, s.CPUCores, s.ProcCount, s.DetectVirt, s.HasDevKVM, s.IPForward)
+		fmt.Fprintf(&b, "Isolation: child_pid_ns=%d | ns_init_procs=%d | dnat=%d (ssh=%d) | syn_sent=%d | smtp25=%d/%d | brute=%d/%d | tcp_inuse=%d | udp_inuse=%d | conntrack=%d\n",
+			s.ChildPIDNSCount, len(s.ChildPIDNSInitProcs), s.DNATCount, s.DNATSSHCount, s.SYNSentCount,
+			s.OutSMTP25Targets, s.OutSMTP25Conns, s.OutBruteTargets, s.OutBruteConns,
+			s.TCPInUse, s.UDPInUse, s.ConntrackCount)
+		if len(s.ExtraUID0Users) > 0 {
+			fmt.Fprintf(&b, "ExtraUID0: %s\n", strings.Join(s.ExtraUID0Users, ", "))
+		}
+		if len(s.FakeKthreads) > 0 {
+			fmt.Fprintf(&b, "FakeKthreads: %s\n", strings.Join(s.FakeKthreads, "; "))
+		}
+		if len(s.SuspiciousExes) > 0 {
+			fmt.Fprintf(&b, "SuspiciousExes: %s\n", strings.Join(s.SuspiciousExes, "; "))
+		}
 		if len(s.PanelMarkers) > 0 {
 			fmt.Fprintf(&b, "Panels: %s\n", strings.Join(s.PanelMarkers, ", "))
 		}

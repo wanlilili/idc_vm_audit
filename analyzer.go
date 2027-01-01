@@ -3,12 +3,33 @@ package main
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
 
 	sdk "github.com/wanlilili/idc_vm_audit/pkg/pluginsdk"
 )
+
+func netOutThreshold(cfg Settings, svc *sdk.Service) float64 {
+	thr := cfg.NetOutSustainedMbps
+	if svc != nil && svc.BandwidthMbps >= 20 {
+		if planThr := float64(svc.BandwidthMbps) * 0.85; planThr < thr {
+			thr = planThr
+		}
+	}
+	return thr
+}
+
+func netInThreshold(cfg Settings, svc *sdk.Service) float64 {
+	thr := math.Max(netOutThreshold(cfg, svc)*1.25, 50.0)
+	if svc != nil && svc.BandwidthMbps >= 20 {
+		if planThr := float64(svc.BandwidthMbps) * 0.90; planThr < thr {
+			thr = planThr
+		}
+	}
+	return thr
+}
 
 // ComputeRRDStats calculates 1-hour average/peak/sustained-ratio metrics.
 func ComputeRRDStats(m *sdk.MetricsResult, cfg Settings, svc *sdk.Service) RRDStats {
@@ -61,13 +82,7 @@ func ComputeRRDStats(m *sdk.MetricsResult, cfg Settings, svc *sdk.Service) RRDSt
 	}
 
 	// NetOut (bytes/sec -> Mbps = bytes * 8 / 1e6)
-	netThr := cfg.NetOutSustainedMbps
-	if svc != nil && svc.BandwidthMbps >= 20 {
-		planThr := float64(svc.BandwidthMbps) * 0.85
-		if planThr < netThr {
-			netThr = planThr
-		}
-	}
+	netThr := netOutThreshold(cfg, svc)
 	var outSum, outMax float64
 	outCnt, outHigh := 0, 0
 	for _, p := range m.NetOutBytes {
@@ -93,18 +108,31 @@ func ComputeRRDStats(m *sdk.MetricsResult, cfg Settings, svc *sdk.Service) RRDSt
 		}
 	}
 
-	// NetIn
-	var inSum float64
-	inCnt := 0
+	// NetIn (bytes/sec -> Mbps)
+	netInThr := netInThreshold(cfg, svc)
+	var inSum, inMax float64
+	inCnt, inHigh := 0, 0
 	for _, p := range m.NetInBytes {
 		if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) || p.Value < 0 {
 			continue
 		}
+		mbps := p.Value * 8.0 / 1_000_000.0
 		inCnt++
-		inSum += p.Value * 8.0 / 1_000_000.0
+		inSum += mbps
+		if mbps > inMax {
+			inMax = mbps
+		}
+		if mbps >= netInThr {
+			inHigh++
+		}
 	}
 	if inCnt > 0 {
 		st.AvgNetInMbps = inSum / float64(inCnt)
+		st.MaxNetInMbps = inMax
+		st.NetInHighRatio = float64(inHigh) / float64(inCnt)
+		if inCnt > st.Samples {
+			st.Samples = inCnt
+		}
 	}
 
 	// Disk IO (bytes/sec -> MB/s = bytes / 1 MiB)
@@ -170,6 +198,7 @@ func AnalyzeService(
 			PlanID:        svc.PlanID,
 			PlanName:      svc.PlanName,
 			VirtType:      svc.VirtType,
+			ServiceStatus: svc.Status,
 			PowerState:    svc.PowerState,
 			AvgCPUPct:     round1(rrd.AvgCPUPct),
 			AvgNetOutMbps: round1(rrd.AvgNetOutMbps),
@@ -221,9 +250,18 @@ func AnalyzeService(
 	case probe != nil:
 		rep.QGAStatus = "ok"
 	default:
-		rep.QGAStatus = "offline"
 		if qgaErr != nil {
 			rep.QGAError = clipRunes(qgaErr.Error(), 240)
+		}
+		switch classifyQGAError(qgaErr) {
+		case "stopped":
+			rep.QGAStatus = "skipped_stopped"
+		case "exec_blocked":
+			rep.QGAStatus = "exec_blocked"
+		case "host_gate":
+			rep.QGAStatus = "skipped_host_gate"
+		default:
+			rep.QGAStatus = "offline"
 		}
 	}
 
@@ -302,21 +340,30 @@ func AnalyzeService(
 				fmt.Sprintf("child_pid_ns=%d, init_ns=%d, DNAT=%d", probe.ChildPIDNSCount, len(initNS), probe.DNATCount))
 		}
 
-		// Libvirt daemon running inside guest without an active VM process yet
+		// Libvirt daemon or nested system-container runtime (e.g. sysbox) without active VM process yet
 		if !hasRule(findings, "NESTED_KVM_ACTIVE") && !hasRule(findings, "RESELL_PANEL_DETECTED") {
 			if matched := matchExec(bins, libvirtBinSigs(), nil); len(matched) > 0 {
 				add("LIBVIRT_DAEMON_ACTIVE", CatNestedVirt, SevMedium, 45,
 					"检测到虚拟化管理守护进程运行",
 					"命中进程: "+strings.Join(matched, ", "))
 			}
+			if matched := matchExec(bins, sysboxBinSigs(), nil); len(matched) > 0 {
+				add("NESTED_SYSTEM_CONTAINER_RUNTIME", CatNestedVirt, SevHigh, 65,
+					"检测到嵌套系统容器运行时（疑似 VPS-in-Docker 二次切分环境）",
+					"命中进程: "+strings.Join(matched, ", "))
+			}
 		}
 
 		// Exposed /dev/kvm without active nested hypervisor (informational only: PVE cpu:host exposes this cleanly)
+		var virtMods []string
 		hasKVMMod := false
 		for _, mod := range probe.LoadedVirtModules {
-			if mod == "kvm_intel" || mod == "kvm_amd" || mod == "kvm" {
+			switch mod {
+			case "kvm_intel", "kvm_amd", "kvm":
 				hasKVMMod = true
-				break
+				virtMods = append(virtMods, mod)
+			case "vboxdrv", "vboxnetflt", "vmmon", "xen", "vfio", "vhost_net", "vhost_vsock":
+				virtMods = append(virtMods, mod)
 			}
 		}
 		if probe.HasDevKVM && hasKVMMod &&
@@ -325,7 +372,7 @@ func AnalyzeService(
 			!hasRule(findings, "LIBVIRT_DAEMON_ACTIVE") {
 			add("KVM_DEV_EXPOSED", CatInfo, SevInfo, 0,
 				"宿主机透传了 /dev/kvm 硬件虚拟化能力（当前未运行嵌套虚拟化进程）",
-				"存在 /dev/kvm 且已加载模块: "+strings.Join(probe.LoadedVirtModules, ", "))
+				"存在 /dev/kvm 且已加载模块: "+strings.Join(virtMods, ", "))
 		}
 
 		// 2. Crypto mining
@@ -342,7 +389,26 @@ func AnalyzeService(
 				fmt.Sprintf("外连目标: %s | 1h平均CPU=%.1f%%", strings.Join(probe.StratumConns, ", "), rrd.AvgCPUPct))
 		}
 
-		// 3. Network abuse & scanning
+		// 3. Network abuse, L2 IP hijacking, ARP spoofing, DDoS, SMTP spam, brute-force, Tor & scanning
+		if hijack, other := checkUnauthorizedInterfaceIPs(svc.IPv4, probe.InterfaceIPv4s); len(hijack) > 0 {
+			add("UNAUTHORIZED_IP_HIJACK", CatNetworkAbuse, SevCritical, 96,
+				"检测到同网段未授权公网 IPv4 绑定（疑似偷 IP / 二层劫持）",
+				strings.Join(hijack, ", "))
+		} else if len(other) > 0 {
+			add("UNAUTHORIZED_IP_BINDING", CatNetworkAbuse, SevHigh, 72,
+				"检测到客机网卡绑定了未登记的公网 IPv4 地址",
+				strings.Join(other, ", "))
+		}
+		if matched := matchExec(bins, arpSpoofBinSigs(), nil); len(matched) > 0 {
+			add("ARP_SPOOF_TOOL_ACTIVE", CatNetworkAbuse, SevCritical, 95,
+				"检测到活跃的 ARP 欺骗 / 二层中间人攻击工具",
+				"命中进程: "+strings.Join(matched, ", "))
+		}
+		if matched := matchExec(bins, ddosBinSigs(), nil); len(matched) > 0 {
+			add("DDOS_TOOL_ACTIVE", CatNetworkAbuse, SevCritical, 90,
+				"检测到活跃的 DDoS / 压力发包攻击工具",
+				"命中进程: "+strings.Join(matched, ", "))
+		}
 		if matched := matchExec(bins, scannerBinSigs(), nil); len(matched) > 0 {
 			add("SCAN_ATTACK_TOOL_ACTIVE", CatNetworkAbuse, SevCritical, 85,
 				"检测到活跃的端口扫描或爆破发包工具",
@@ -352,6 +418,33 @@ func AnalyzeService(
 			add("SYN_FLOOD_OR_BRUTEFORCE", CatNetworkAbuse, SevHigh, 70,
 				"检测到异常并发连接或大量半开 SYN_SENT 发包特征",
 				fmt.Sprintf("SYN_SENT=%d, TCP_inuse=%d, conntrack=%d", probe.SYNSentCount, probe.TCPInUse, probe.ConntrackCount))
+		}
+		if probe.OutBruteTargets >= 18 {
+			sev, score := SevHigh, 78
+			if probe.OutBruteTargets >= 40 {
+				sev, score = SevCritical, 88
+			}
+			add("OUTBOUND_BRUTEFORCE_ACTIVE", CatNetworkAbuse, sev, score,
+				"检测到大量出向 SSH/Telnet/SMB/RDP/VNC 爆破连接",
+				fmt.Sprintf("目标IP数=%d, 活跃连接数=%d", probe.OutBruteTargets, probe.OutBruteConns))
+		}
+		if probe.OutSMTP25Targets >= 8 || probe.OutSMTP25Conns >= 15 {
+			add("SMTP_SPAM_SUSPECTED", CatNetworkAbuse, SevHigh, 76,
+				"检测到大量出向 25 端口 SMTP 直连发信（疑似垃圾邮件滥用）",
+				fmt.Sprintf("目标MX数=%d, 活跃连接数=%d", probe.OutSMTP25Targets, probe.OutSMTP25Conns))
+		}
+		if probe.UDPInUse >= 2500 && rrd.AvgNetOutMbps >= 50 {
+			add("UDP_FLOOD_SUSPECTED", CatNetworkAbuse, SevHigh, 74,
+				"检测到高 UDP 套接字并发并伴随持续高出向流量（疑似 UDP 洪水）",
+				fmt.Sprintf("UDP_inuse=%d, 1h平均出向=%.1f Mbps", probe.UDPInUse, rrd.AvgNetOutMbps))
+		}
+		if cfg.FlagTor && (bins["tor"] || probe.TorProcSeen) && (len(probe.TorListenPorts) > 0 || probe.TCPInUse >= 80) {
+			ev := fmt.Sprintf("TCP_inuse=%d", probe.TCPInUse)
+			if len(probe.TorListenPorts) > 0 {
+				ev = fmt.Sprintf("监听端口=%v, %s", probe.TorListenPorts, ev)
+			}
+			add("TOR_RELAY_ACTIVE", CatNetworkAbuse, SevMedium, 50,
+				"检测到 Tor 中继/出口节点运行特征", ev)
 		}
 		if cfg.FlagP2P {
 			matched := matchExec(bins, p2pBinSigs(), nil)
@@ -367,7 +460,51 @@ func AnalyzeService(
 			}
 		}
 
-		// 5a. Rootkit / process hiding signals
+		// 3b. Chronic guest overload / fork-bomb thrashing
+		coresForLoad := probe.CPUCores
+		if coresForLoad <= 0 {
+			coresForLoad = int(svc.CPUCores)
+		}
+		if coresForLoad <= 0 {
+			coresForLoad = 1
+		}
+		load5Thr := math.Max(12.0, float64(coresForLoad)*4.0)
+		load15Thr := math.Max(10.0, float64(coresForLoad)*3.0)
+		if (probe.Load5 >= load5Thr && probe.Load15 >= load15Thr) || probe.ProcCount >= 2500 {
+			sev, score := SevMedium, 45
+			if probe.ProcCount >= 4000 || (probe.Load15 >= load15Thr*2.0 && probe.Load5 >= load5Thr*2.0) {
+				sev, score = SevHigh, 65
+			}
+			add("GUEST_OVERLOAD_THRASHING", CatResourceAbuse, sev, score,
+				"客机长期高负载或进程数异常膨胀（疑似失控/Fork炸弹）",
+				fmt.Sprintf("load=%.2f/%.2f/%.2f (核数=%d), 进程数=%d", probe.Load1, probe.Load5, probe.Load15, coresForLoad, probe.ProcCount))
+		}
+
+		// 5a. Rootkit / masquerade / fileless / UID-0 backdoor / process hiding signals
+		if rkHits := matchModuleNames(probe.LoadedVirtModules, rootkitModSigs()); len(rkHits) > 0 {
+			add("LKM_ROOTKIT_DETECTED", CatQGAEvasion, SevCritical, 98,
+				"检测到已知内核级 Rootkit 模块加载",
+				"命中模块: "+strings.Join(rkHits, ", "))
+		}
+		if len(probe.FakeKthreads) > 0 {
+			add("KERNEL_THREAD_MASQUERADE", CatQGAEvasion, SevCritical, 92,
+				"检测到用户态可执行程序伪装成 Linux 内核线程",
+				strings.Join(probe.FakeKthreads, "; "))
+		}
+		if len(probe.SuspiciousExes) > 0 {
+			sev, score := SevHigh, 78
+			if rrd.AvgCPUPct >= 50 || probe.Load1 >= 2.0 {
+				sev, score = SevCritical, 88
+			}
+			add("FILELESS_OR_SHM_EXEC", CatQGAEvasion, sev, score,
+				"检测到从 /dev/shm、隐藏临时目录或已删除路径运行的木马进程",
+				strings.Join(probe.SuspiciousExes, "; "))
+		}
+		if len(probe.ExtraUID0Users) > 0 {
+			add("EXTRA_UID0_ACCOUNT", CatQGAEvasion, SevHigh, 68,
+				"检测到除 root/toor 外的异常 UID=0 特权后门账号",
+				"账号: "+strings.Join(probe.ExtraUID0Users, ", "))
+		}
 		if probe.LDPreloadNonEmpty {
 			add("PROCESS_HIDING_SUSPECTED", CatQGAEvasion, SevHigh, 75,
 				"检测到 /etc/ld.so.preload 非空（疑似进程隐藏/Rootkit 注入）",
@@ -402,13 +539,7 @@ func AnalyzeService(
 					rrd.AvgCPUPct, rrd.MaxCPUPct, rrd.CPUHighRatio*100, cfg.CPUSustainedPct))
 		}
 
-		netThr := cfg.NetOutSustainedMbps
-		if svc.BandwidthMbps >= 20 {
-			planThr := float64(svc.BandwidthMbps) * 0.85
-			if planThr < netThr {
-				netThr = planThr
-			}
-		}
+		netThr := netOutThreshold(cfg, svc)
 		if rrd.AvgNetOutMbps >= netThr {
 			sev, score := SevMedium, 45
 			if rrd.AvgNetOutMbps >= netThr*1.2 || rrd.NetOutHighRatio >= 0.85 {
@@ -418,6 +549,18 @@ func AnalyzeService(
 				fmt.Sprintf("1h 持续出向带宽异常（平均 %.1f Mbps）", rrd.AvgNetOutMbps),
 				fmt.Sprintf("avg=%.1f Mbps, max=%.1f Mbps, 阈值=%.1f Mbps",
 					rrd.AvgNetOutMbps, rrd.MaxNetOutMbps, netThr))
+		}
+
+		netInThr := netInThreshold(cfg, svc)
+		if rrd.AvgNetInMbps >= netInThr {
+			sev, score := SevMedium, 42
+			if rrd.AvgNetInMbps >= netInThr*1.2 || rrd.NetInHighRatio >= 0.85 {
+				sev, score = SevHigh, 60
+			}
+			add("NET_IN_SUSTAINED_HIGH", CatResourceAbuse, sev, score,
+				fmt.Sprintf("1h 持续入向带宽异常（平均 %.1f Mbps）", rrd.AvgNetInMbps),
+				fmt.Sprintf("avg=%.1f Mbps, max=%.1f Mbps, 阈值=%.1f Mbps",
+					rrd.AvgNetInMbps, rrd.MaxNetInMbps, netInThr))
 		}
 
 		if rrd.AvgDiskIOMbps >= cfg.DiskIOSustainedMBps {
@@ -432,8 +575,12 @@ func AnalyzeService(
 		}
 	}
 
-	// --- 5b. QGA offline / evasion check ---
-	if rep.QGAStatus == "offline" {
+	// --- 5b. QGA exec-blocked / offline / evasion check ---
+	if rep.QGAStatus == "exec_blocked" {
+		add("QGA_EXEC_BLOCKED", CatQGAEvasion, SevHigh, 70,
+			"检测到客机 QGA 在线但显式封禁了 guest-exec 指令（疑似人为屏蔽安全审计）",
+			firstNonEmpty(rep.QGAError, "guest-exec rpc disabled"))
+	} else if rep.QGAStatus == "offline" {
 		if rrd.AvgCPUPct >= 60 || rrd.MaxCPUPct >= 85 || rrd.AvgNetOutMbps >= 30 {
 			add("QGA_OFFLINE_HIGH_LOAD", CatQGAEvasion, SevHigh, 72,
 				"运行中虚拟机 QGA 失联且伴随高资源占用（疑似恶意关停 Agent 逃避审计）",
@@ -514,9 +661,135 @@ func isExempted(wl *WhitelistEntry, f AuditFinding) bool {
 		return f.RuleID == "HIGH_CONTAINER_DENSITY" || f.RuleID == "CONTAINER_NAT_RESELLING"
 	case "resource_abuse":
 		return f.Category == CatResourceAbuse
+	case "network_abuse":
+		return f.Category == CatNetworkAbuse &&
+			f.RuleID != "UNAUTHORIZED_IP_HIJACK" &&
+			f.RuleID != "ARP_SPOOF_TOOL_ACTIVE" &&
+			f.RuleID != "DDOS_TOOL_ACTIVE"
 	default:
 		return false
 	}
+}
+
+func classifyQGAError(err error) string {
+	if err == nil {
+		return "offline"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "is not running"):
+		return "stopped"
+	case strings.Contains(msg, "guest agent exec disabled") || strings.Contains(msg, "has been disabled"):
+		return "exec_blocked"
+	case strings.Contains(msg, "second pair of hands"),
+		strings.Contains(msg, "dual approval"),
+		strings.Contains(msg, "during a migration"),
+		strings.Contains(msg, "held by staff"),
+		strings.Contains(msg, "permission denied"),
+		strings.Contains(msg, "permission check failed"),
+		strings.Contains(msg, "no hypervisor id"),
+		strings.Contains(msg, "no guest"),
+		strings.Contains(msg, "qemu-only"):
+		return "host_gate"
+	default:
+		return "offline"
+	}
+}
+
+func isPublicGlobalIPv4(raw string) (netip.Addr, bool) {
+	a, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil || !a.Is4() {
+		return netip.Addr{}, false
+	}
+	if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() {
+		return netip.Addr{}, false
+	}
+	// Exclude CGNAT (100.64.0.0/10), Clash/benchmarking fake-IP (198.18.0.0/15),
+	// unspecified/this-network (0.0.0.0/8), IETF protocol assignments (192.0.0.0/24),
+	// and reserved (240.0.0.0/4).
+	b := a.As4()
+	if b[0] == 0 || b[0] >= 240 {
+		return netip.Addr{}, false
+	}
+	if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+		return netip.Addr{}, false
+	}
+	if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
+		return netip.Addr{}, false
+	}
+	if b[0] == 192 && b[1] == 0 && b[2] == 0 {
+		return netip.Addr{}, false
+	}
+	return a, true
+}
+
+func isPrimaryEthernetName(name string) bool {
+	return strings.HasPrefix(name, "eth") ||
+		strings.HasPrefix(name, "ens") ||
+		strings.HasPrefix(name, "enp") ||
+		strings.HasPrefix(name, "eno")
+}
+
+func checkUnauthorizedInterfaceIPs(assigned []string, ifaces []InterfaceIP) (sameSlash24, other []string) {
+	var allowed []netip.Addr
+	allowedSet := map[netip.Addr]bool{}
+	for _, s := range assigned {
+		if a, ok := isPublicGlobalIPv4(s); ok {
+			allowed = append(allowed, a)
+			allowedSet[a] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	for _, ifa := range ifaces {
+		if !isPrimaryEthernetName(ifa.Name) {
+			continue
+		}
+		a, ok := isPublicGlobalIPv4(ifa.IP)
+		if !ok || allowedSet[a] {
+			continue
+		}
+		label := ifa.Name + ":" + a.String()
+		if seen[label] {
+			continue
+		}
+		seen[label] = true
+		ab := a.As4()
+		matched24 := false
+		for _, al := range allowed {
+			alb := al.As4()
+			if ab[0] == alb[0] && ab[1] == alb[1] && ab[2] == alb[2] {
+				matched24 = true
+				break
+			}
+		}
+		if matched24 {
+			sameSlash24 = append(sameSlash24, label)
+		} else {
+			other = append(other, label)
+		}
+	}
+	sort.Strings(sameSlash24)
+	sort.Strings(other)
+	return sameSlash24, other
+}
+
+func matchModuleNames(loaded, sigs []string) []string {
+	set := make(map[string]bool, len(loaded))
+	for _, m := range loaded {
+		set[strings.ToLower(strings.TrimSpace(m))] = true
+	}
+	var hits []string
+	for _, sig := range sigs {
+		ls := strings.ToLower(sig)
+		if set[ls] {
+			hits = append(hits, sig)
+		}
+	}
+	sort.Strings(hits)
+	return hits
 }
 
 func extractProcTargets(p *GuestProbeSnapshot) (map[string]bool, string) {
