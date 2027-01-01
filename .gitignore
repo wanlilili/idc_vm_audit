@@ -1,0 +1,6 @@
+plugin.wasm
+*.wasm
+*.zip
+dist/
+coverage.out
+*.exe

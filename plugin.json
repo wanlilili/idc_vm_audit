@@ -1,0 +1,179 @@
+{
+  "id": "idc_vm_audit",
+  "name": "PVE 虚拟机安全审计",
+  "version": "1.0.0",
+  "author": "wanlilili",
+  "description": "管理员专用的 PVE 虚拟机安全与合规审计中心：基于 QGA 客机只读探针与 PVE RRD 指标交叉印证，识别二次虚拟化售卖（KVM 套娃、PVE/Virtualizor/魔方等面板、LXC/Docker 批量 NAT 小鸡）、恶意挖矿、发包扫描及 CPU/IO/带宽异常占用，支持定时巡检、白名单豁免、运维告警与一键关机止损。",
+  "abi": 1,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "kv",
+    "services.read",
+    "nodes.read",
+    "catalog.read",
+    "jobs",
+    "schedules",
+    "notify.send",
+    "guest.exec",
+    "services.power"
+  ],
+  "events": [
+    "plugin.enabled",
+    "plugin.configured",
+    "plugin.upgraded",
+    "schedule.triggered",
+    "service.provisioned",
+    "service.terminated",
+    "job.completed",
+    "job.failed"
+  ],
+  "admin_page": {
+    "title": "VM 安全审计",
+    "icon": "Shield"
+  },
+  "admin_service_panel": {
+    "title": "安全与合规审计",
+    "icon": "Shield"
+  },
+  "api_endpoints": [
+    {
+      "name": "overview",
+      "scope": "admin",
+      "methods": ["GET"],
+      "rate_limit": 120
+    },
+    {
+      "name": "findings",
+      "scope": "admin",
+      "methods": ["GET"],
+      "rate_limit": 120
+    },
+    {
+      "name": "report",
+      "scope": "admin",
+      "methods": ["GET"],
+      "rate_limit": 120
+    },
+    {
+      "name": "scan",
+      "scope": "admin",
+      "methods": ["POST"],
+      "rate_limit": 30
+    }
+  ],
+  "config": [
+    {
+      "key": "scope_nodes",
+      "label": "纳入审计的节点（留空=全部节点）",
+      "type": "multiselect",
+      "source": "nodes",
+      "help": "留空表示审计全部节点；勾选后仅对所选节点上的运行中虚拟机执行审计。"
+    },
+    {
+      "key": "exclude_plans",
+      "label": "豁免审计的套餐（如独享母鸡/算力套餐）",
+      "type": "multiselect",
+      "source": "plans",
+      "help": "勾选允许嵌套虚拟化或长期满载的套餐，巡检时自动跳过。"
+    },
+    {
+      "key": "auto_patrol_enabled",
+      "label": "启用定时自动巡检",
+      "type": "bool",
+      "default": "true",
+      "help": "开启后由后台调度器按下方 Cron 表达式自动发起全量巡检。"
+    },
+    {
+      "key": "patrol_cron",
+      "label": "自动巡检 Cron 表达式（5 段）",
+      "type": "cron",
+      "default": "0 */4 * * *",
+      "help": "标准 5 段 Cron（最小间隔 1 分钟），默认每 4 小时自动巡检一次。"
+    },
+    {
+      "key": "patrol_timezone",
+      "label": "巡检时区（IANA）",
+      "type": "text",
+      "default": "Asia/Shanghai",
+      "help": "标准 IANA 时区名称，例如 Asia/Shanghai 或 UTC。"
+    },
+    {
+      "key": "scan_on_provision",
+      "label": "新开通机器 10 分钟后自动首检",
+      "type": "bool",
+      "default": "true",
+      "help": "机器首次交付 10 分钟后（待系统与 QGA 启动就绪）自动执行一次基线审计。"
+    },
+    {
+      "key": "qga_timeout_sec",
+      "label": "单机 QGA 探针超时（秒，3–15）",
+      "type": "number",
+      "default": "5",
+      "help": "控制 QGA 失联或关闭时的快速失败阈值，避免拖慢批量巡检。"
+    },
+    {
+      "key": "cpu_sustained_pct",
+      "label": "1h 持续 CPU 占用告警阈值（%）",
+      "type": "number",
+      "default": "85",
+      "help": "基于 PVE RRD 最近 1 小时平均值判定，短时尖峰不会误报。"
+    },
+    {
+      "key": "net_out_sustained_mbps",
+      "label": "1h 持续出向带宽告警阈值（Mbps）",
+      "type": "number",
+      "default": "80",
+      "help": "最近 1 小时平均出向带宽超过此值（或 ≥ 套餐带宽 85%）时触发告警。"
+    },
+    {
+      "key": "disk_io_sustained_mbps",
+      "label": "1h 持续磁盘读写告警阈值（MB/s）",
+      "type": "number",
+      "default": "120",
+      "help": "最近 1 小时平均磁盘读写吞吐之和超过此值时触发告警。"
+    },
+    {
+      "key": "container_resell_threshold",
+      "label": "容器数量疑似切分阈值（个）",
+      "type": "number",
+      "default": "10",
+      "help": "普通少量 Docker 应用容器不计违规；超过该数量或检测到独立 init/sshd 命名空间及批量 DNAT 端口转发时判定为疑似 NAT 小鸡售卖。"
+    },
+    {
+      "key": "flag_p2p",
+      "label": "检测 BT/PT 大流量下载进程",
+      "type": "bool",
+      "default": "true",
+      "help": "开启后识别 qbittorrent-nox、transmission-daemon、deluged、rtorrent 等 P2P 进程。"
+    },
+    {
+      "key": "alert_channel",
+      "label": "风险告警推送通道",
+      "type": "select",
+      "default": "ops",
+      "options": [
+        { "value": "off", "label": "关闭自动推送（仅后台看板记录）" },
+        { "value": "ops", "label": "运维通道（客服工作台/群话题或员工私信）" },
+        { "value": "admin", "label": "仅管理员私信（高权限直推）" }
+      ]
+    },
+    {
+      "key": "alert_min_level",
+      "label": "触发告警最低风险等级",
+      "type": "select",
+      "default": "high",
+      "options": [
+        { "value": "critical", "label": "仅严重（评分 ≥ 80）" },
+        { "value": "high", "label": "高危及以上（评分 ≥ 60）" },
+        { "value": "medium", "label": "中危及以上（评分 ≥ 35）" }
+      ]
+    },
+    {
+      "key": "alert_cooldown_hours",
+      "label": "同实例重复告警冷却时间（小时）",
+      "type": "number",
+      "default": "12",
+      "help": "同一实例在冷却窗口内不重复刷屏告警，范围 1–168 小时。"
+    }
+  ]
+}

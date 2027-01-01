@@ -1,0 +1,941 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	sdk "github.com/wanlilili/idc_vm_audit/pkg/pluginsdk"
+)
+
+// fakeHost provides an in-memory HostBridge for deterministic tests.
+type fakeHost struct {
+	mu          sync.Mutex
+	now         time.Time
+	kv          map[string]string
+	kvTTL       map[string]int
+	services    map[string]*sdk.Service
+	templates   []sdk.Template
+	guestOut    map[string]GuestExecReply
+	guestErr    map[string]error
+	metrics     map[string]*sdk.MetricsResult
+	jobs        map[string]*sdk.Job
+	schedules   map[string]*sdk.Schedule
+	alerts      []string
+	audits      []string
+	powerCalls  []string
+	jobSeq      int
+	failAlerts  bool
+}
+
+func newFakeHost() *fakeHost {
+	return &fakeHost{
+		now:       time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC),
+		kv:        map[string]string{},
+		kvTTL:     map[string]int{},
+		services:  map[string]*sdk.Service{},
+		guestOut:  map[string]GuestExecReply{},
+		guestErr:  map[string]error{},
+		metrics:   map[string]*sdk.MetricsResult{},
+		jobs:      map[string]*sdk.Job{},
+		schedules: map[string]*sdk.Schedule{},
+	}
+}
+
+func (f *fakeHost) KVGet(key string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.kv[key]
+	return v, ok, nil
+}
+func (f *fakeHost) KVSetTTL(key, value string, ttlSec int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kv[key] = value
+	f.kvTTL[key] = ttlSec
+	return nil
+}
+func (f *fakeHost) KVDelete(key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.kv, key)
+	delete(f.kvTTL, key)
+	return nil
+}
+func (f *fakeHost) KVListPage(prefix, cursor string, limit int) ([]string, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var keys []string
+	for k := range f.kv {
+		if strings.HasPrefix(k, prefix) && (cursor == "" || k > cursor) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	if limit <= 0 {
+		limit = 200
+	}
+	if len(keys) > limit {
+		return keys[:limit], keys[limit-1], true, nil
+	}
+	return keys, "", false, nil
+}
+func (f *fakeHost) KVBatchGet(keys []string) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]string{}
+	for _, k := range keys {
+		if v, ok := f.kv[k]; ok {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+func (f *fakeHost) LockAcquire(string, int) (bool, string, int64, error) { return true, "tok", 1, nil }
+func (f *fakeHost) LockRelease(string, string) (bool, error)             { return true, nil }
+func (f *fakeHost) GetService(id string) (*sdk.Service, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.services[id]
+	if !ok {
+		return nil, errors.New("no such service")
+	}
+	cp := *s
+	return &cp, nil
+}
+func (f *fakeHost) ListServices(status, query string, limit, offset int) ([]sdk.Service, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []sdk.Service
+	for _, s := range f.services {
+		if status != "" && s.Status != status {
+			continue
+		}
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	total := len(out)
+	if offset >= len(out) {
+		return nil, total, nil
+	}
+	end := offset + limit
+	if limit <= 0 || end > len(out) {
+		end = len(out)
+	}
+	return out[offset:end], total, nil
+}
+func (f *fakeHost) ListNodes() ([]sdk.Node, error)         { return []sdk.Node{{ID: "node-1", Name: "pve-hk-1"}}, nil }
+func (f *fakeHost) ListTemplates() ([]sdk.Template, error) { return f.templates, nil }
+func (f *fakeHost) GuestExec(serviceID, _ string, _ int) (GuestExecReply, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err, ok := f.guestErr[serviceID]; ok {
+		return GuestExecReply{}, err
+	}
+	if r, ok := f.guestOut[serviceID]; ok {
+		return r, nil
+	}
+	return GuestExecReply{Stdout: cleanLinuxProbeOutput(), Exited: true, ExitCode: 0}, nil
+}
+func (f *fakeHost) ServiceMetrics(serviceID string) (*sdk.MetricsResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m, ok := f.metrics[serviceID]; ok {
+		return m, nil
+	}
+	return &sdk.MetricsResult{
+		CPUPercent:  []sdk.ChartPoint{{Ts: 1, Value: 10}, {Ts: 2, Value: 12}, {Ts: 3, Value: 11}, {Ts: 4, Value: 10}},
+		NetOutBytes: []sdk.ChartPoint{{Ts: 1, Value: 1e5}, {Ts: 2, Value: 1e5}, {Ts: 3, Value: 1e5}, {Ts: 4, Value: 1e5}},
+		DiskIOBytes: []sdk.ChartPoint{{Ts: 1, Value: 1e6}, {Ts: 2, Value: 1e6}, {Ts: 3, Value: 1e6}, {Ts: 4, Value: 1e6}},
+	}, nil
+}
+func (f *fakeHost) ServicePower(serviceID, command string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.powerCalls = append(f.powerCalls, serviceID+":"+command)
+	return nil
+}
+func (f *fakeHost) JobEnqueue(kind string, payload map[string]any, serviceID, _ string, _, _, _ int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.jobSeq++
+	id := fmt.Sprintf("job-%d", f.jobSeq)
+	f.jobs[id] = &sdk.Job{ID: id, Kind: kind, Status: "queued", ServiceID: serviceID}
+	_ = payload
+	return id, nil
+}
+func (f *fakeHost) JobGet(id string) (*sdk.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	j, ok := f.jobs[id]
+	if !ok {
+		return nil, errors.New("no such job")
+	}
+	cp := *j
+	return &cp, nil
+}
+func (f *fakeHost) JobList(string, int, int) ([]sdk.Job, int, error) { return nil, 0, nil }
+func (f *fakeHost) JobProgress(percent int, stage, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, j := range f.jobs {
+		if j.Status == "running" {
+			j.Progress = percent
+			j.Stage = stage
+		}
+	}
+	return nil
+}
+func (f *fakeHost) JobCancel(string) (bool, error) { return true, nil }
+func (f *fakeHost) ScheduleUpsert(key, cron, timezone, serviceID string, payload map[string]any, enabled bool) (*sdk.Schedule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sc := &sdk.Schedule{ID: "sc-" + key, ScheduleKey: key, Cron: cron, Timezone: timezone, ServiceID: serviceID, Payload: payload, Enabled: enabled, NextRunAt: "2027-01-01T16:00:00Z"}
+	f.schedules[key] = sc
+	return sc, nil
+}
+func (f *fakeHost) ScheduleDelete(key string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.schedules[key]
+	delete(f.schedules, key)
+	return ok, nil
+}
+func (f *fakeHost) ScheduleList(int, int) ([]sdk.Schedule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []sdk.Schedule
+	for _, sc := range f.schedules {
+		out = append(out, *sc)
+	}
+	return out, nil
+}
+func (f *fakeHost) NotifyStaffAlert(channel, title, body, _ string) (map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failAlerts {
+		return nil, errors.New("bot offline")
+	}
+	f.alerts = append(f.alerts, channel+"|"+title+"|"+body)
+	return map[string]any{"delivered": true}, nil
+}
+func (f *fakeHost) NotifyStaffAlertStatus() (map[string]any, error) {
+	return map[string]any{"ops_ready": true, "admin_ready": true}, nil
+}
+func (f *fakeHost) AuditWrite(action, targetType, targetID, detail, result string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.audits = append(f.audits, fmt.Sprintf("%s:%s:%s:%s:%s", action, targetType, targetID, result, detail))
+	return nil
+}
+func (f *fakeHost) Log(string, string) {}
+func (f *fakeHost) Now() time.Time     { return f.now }
+
+func withFakeHost(t *testing.T) *fakeHost {
+	t.Helper()
+	prev := host
+	fh := newFakeHost()
+	host = fh
+	t.Cleanup(func() { host = prev })
+	return fh
+}
+
+func cleanLinuxProbeOutput() string {
+	return `===SEC:META===
+Linux 6.1.0-20-amd64 x86_64
+86400.00 172000.00
+0.15 0.12 0.10 1/120 1234
+NPROC=2
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+DEV_VBOX=0
+DEV_TUN=1
+CPU_VIRT=0
+DETECT_VIRT=kvm
+===SEC:MODS===
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+1 0.1 0.3 systemd /sbin/init
+501 1.2 2.4 nginx nginx: master process
+---SUSPECT---
+===SEC:NETDEV===
+lo
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+TCP: inuse 12 orphan 0 tw 2 alloc 15 mem 1
+UDP: inuse 3 mem 0
+CONNTRACK=18
+SYNSENT=0
+===SEC:END===`
+}
+
+func sampleService(id, hostname string) *sdk.Service {
+	return &sdk.Service{
+		ID:            id,
+		UserID:        "user-1",
+		UserEmail:     "customer@example.com",
+		Hostname:      hostname,
+		Status:        "active",
+		PlanID:        "plan-std",
+		PlanName:      "标准 KVM 2C4G",
+		IPv4:          []string{"198.51.100.10"},
+		Node:          sdk.Node{ID: "node-1", Name: "pve-hk-1"},
+		VMID:          101,
+		VirtType:      "kvm",
+		CPUCores:      2,
+		MemoryMB:      4096,
+		DiskGB:        40,
+		BandwidthMbps: 100,
+		PowerState:    "running",
+		TemplateSlug:  "debian-12",
+	}
+}
+
+func TestAdminOnlyGuard(t *testing.T) {
+	withFakeHost(t)
+	cases := []struct {
+		name string
+		req  *sdk.Request
+	}{
+		{"customer_admin_page", &sdk.Request{Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "customer"}}},
+		{"customer_api", &sdk.Request{Kind: sdk.KindAPI, Endpoint: "overview", Actor: sdk.Actor{Type: "customer"}}},
+		{"client_panel", &sdk.Request{Kind: sdk.KindClientPanel, Actor: sdk.Actor{Type: "staff"}}},
+		{"client_page", &sdk.Request{Kind: sdk.KindClientPage, Actor: sdk.Actor{Type: "staff"}}},
+		{"checkout_hook", &sdk.Request{Kind: sdk.KindCheckoutHook, Actor: sdk.Actor{Type: "system"}}},
+		{"webhook", &sdk.Request{Kind: sdk.KindWebhook, Actor: sdk.Actor{Type: "system"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := handle(tc.req)
+			if !resp.Hidden || resp.Error == "" {
+				t.Fatalf("expected hidden refusal for %s, got %+v", tc.name, resp)
+			}
+		})
+	}
+}
+
+func TestNestedVirtAndNATResellingDetection(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+
+	// Case 1: active nested KVM hypervisor
+	kvmOut := `===SEC:META===
+Linux 6.1.0 x86_64
+NPROC=4
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=1
+CPU_VIRT=4
+===SEC:MODS===
+kvm_intel 368640 1 - Live 0x0
+kvm 1126400 1 kvm_intel, Live 0x0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+900 40.0 30.0 qemu-system-x86_64 /usr/bin/qemu-system-x86_64 -enable-kvm -m 2048
+---SUSPECT---
+900 /usr/bin/qemu-system-x86_64 -enable-kvm -m 2048
+===SEC:NETDEV===
+eth0
+tap0
+===SEC:NAT===
+IPFWD=1
+===SEC:SOCK===
+TCP: inuse 10 orphan 0 tw 0
+SYNSENT=0
+===SEC:END===`
+	snap, err := ParseGuestProbe(kvmOut)
+	if err != nil {
+		t.Fatalf("parse kvm probe: %v", err)
+	}
+	rep := AnalyzeService(sampleService("s1", "vm-nested"), "debian", snap, nil, nil, nil, cfg, now)
+	if rep.Severity != SevCritical || !containsString(rep.Categories, CatNestedVirt) || !hasRule(rep.Findings, "NESTED_KVM_ACTIVE") {
+		t.Fatalf("expected critical NESTED_KVM_ACTIVE, got score=%d sev=%s findings=%+v", rep.RiskScore, rep.Severity, rep.Findings)
+	}
+
+	// Case 2: Virtualizor/OneClickVirt panel + LXC guest dirs
+	panelOut := `===SEC:META===
+Linux 6.1.0 x86_64
+NPROC=4
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:PANELS===
+PANEL=/usr/local/virtualizor
+ROOTFS=/var/lib/lxc:5
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=5
+NSINIT=2001|pid:[4026532200]|init
+NSINIT=2010|pid:[4026532200]|sshd
+NSINIT=3001|pid:[4026532300]|systemd
+NSINIT=3010|pid:[4026532300]|sshd
+===SEC:PROCS===
+---SUSPECT---
+===SEC:NETDEV===
+veth1
+veth2
+lxcbr0
+===SEC:NAT===
+IPFWD=1
+-A PREROUTING -p tcp --dport 2201 -j DNAT --to-destination 10.0.3.10:22
+-A PREROUTING -p tcp --dport 2202 -j DNAT --to-destination 10.0.3.11:22
+-A PREROUTING -p tcp --dport 2203 -j DNAT --to-destination 10.0.3.12:22
+===SEC:SOCK===
+PANELPORT=0FD5
+===SEC:END===`
+	psnap, err := ParseGuestProbe(panelOut)
+	if err != nil {
+		t.Fatalf("parse panel probe: %v", err)
+	}
+	prep := AnalyzeService(sampleService("s2", "vm-resell"), "ubuntu", psnap, nil, nil, nil, cfg, now)
+	if prep.Severity != SevCritical || !hasRule(prep.Findings, "RESELL_PANEL_DETECTED") || !hasRule(prep.Findings, "CONTAINER_NAT_RESELLING") {
+		t.Fatalf("expected RESELL_PANEL_DETECTED + CONTAINER_NAT_RESELLING, got %+v", prep.Findings)
+	}
+}
+
+func TestNormalDockerNoFalsePositive(t *testing.T) {
+	cfg := parseSettings(nil)
+	out := `===SEC:META===
+Linux 6.1.0 x86_64
+10000.0 20000.0
+0.20 0.25 0.22 1/200 500
+NPROC=4
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:MODS===
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=4
+CLIDIR=docker:4
+===SEC:PROCS===
+1000 1.2 4.0 nginx nginx: master process
+1001 2.0 8.5 postgres postgres -D /var/lib/postgresql
+1002 0.5 1.2 redis-server redis-server *:6379
+1003 1.0 3.0 node node dist/server.js
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+docker0
+vethaaa1
+vethaaa2
+vethaaa3
+vethaaa4
+===SEC:NAT===
+IPFWD=1
+-A PREROUTING -p tcp --dport 80 -j DNAT --to-destination 172.17.0.2:80
+-A PREROUTING -p tcp --dport 443 -j DNAT --to-destination 172.17.0.2:443
+===SEC:SOCK===
+TCP: inuse 20 orphan 0 tw 3
+SYNSENT=1
+===SEC:END===`
+	snap, err := ParseGuestProbe(out)
+	if err != nil {
+		t.Fatalf("parse normal docker: %v", err)
+	}
+	rep := AnalyzeService(sampleService("s-dev", "dev-docker"), "debian", snap, nil, nil, nil, cfg, time.Now().UTC())
+	if rep.RiskScore != 0 || rep.Severity != SevClean {
+		t.Fatalf("expected normal docker stack to be clean (score=0), got score=%d sev=%s findings=%+v",
+			rep.RiskScore, rep.Severity, rep.Findings)
+	}
+}
+
+func TestMinerAndNetworkAbuseAndRootkitDetection(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+
+	// Miner + scan tool + SYN flood + ld.so.preload (tokens assembled at runtime to avoid host AV false positives)
+	minerBin := sigJoin("xm", "rig")
+	stratumProto := sigJoin("stratum+", "tcp")
+	poolHost := sigJoin("c3", "pool")
+	scanBin := sigJoin("mass", "can")
+	scanNet := sigJoin("0.0.", "0.0/0")
+	hideLib := sigJoin("libprocess", "hider.so")
+	badOut := fmt.Sprintf(`===SEC:META===
+Linux 6.1.0 x86_64
+80000.0 1000.0
+3.50 3.20 3.10 4/200 999
+NPROC=2
+LDPRELOAD=NONEMPTY
+/usr/local/lib/%s
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+500 180.0 25.0 %s ./%s -o %s://pool.%s.org:13333
+501 20.0 1.0 %s %s -p80 %s --rate=50000
+---SUSPECT---
+500 ./%s -o %s://pool.%s.org:13333
+501 %s -p80 %s --rate=50000
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+TCP: inuse 16000 orphan 10 tw 200
+CONNTRACK=18000
+SYNSENT=420
+STRATUM=01020304:0D05
+===SEC:END===`, hideLib, minerBin, minerBin, stratumProto, poolHost, scanBin, scanBin, scanNet, minerBin, stratumProto, poolHost, scanBin, scanNet)
+	snap, err := ParseGuestProbe(badOut)
+	if err != nil {
+		t.Fatalf("parse bad probe: %v", err)
+	}
+	metrics := &sdk.MetricsResult{
+		CPUPercent: []sdk.ChartPoint{{Ts: 1, Value: 95}, {Ts: 2, Value: 96}, {Ts: 3, Value: 97}, {Ts: 4, Value: 98}},
+	}
+	rep := AnalyzeService(sampleService("s-bad", "vm-miner"), "debian", snap, nil, metrics, nil, cfg, now)
+	for _, want := range []string{"MINER_PROCESS_DETECTED", "MINER_STRATUM_CONN", "SCAN_ATTACK_TOOL_ACTIVE", "SYN_FLOOD_OR_BRUTEFORCE", "PROCESS_HIDING_SUSPECTED", "CPU_SUSTAINED_HIGH"} {
+		if !hasRule(rep.Findings, want) {
+			t.Fatalf("missing expected rule %s in findings: %+v", want, rep.Findings)
+		}
+	}
+
+	// QGA offline while RRD shows heavy load => QGA_OFFLINE_HIGH_LOAD (high evasion alert)
+	evasion := AnalyzeService(sampleService("s-evade", "vm-no-qga"), "debian", nil, errors.New("guest agent timeout"), metrics, nil, cfg, now)
+	if evasion.QGAStatus != "offline" || !hasRule(evasion.Findings, "QGA_OFFLINE_HIGH_LOAD") || evasion.Severity != SevCritical && evasion.Severity != SevHigh {
+		t.Fatalf("expected QGA_OFFLINE_HIGH_LOAD, got status=%s sev=%s score=%d findings=%+v",
+			evasion.QGAStatus, evasion.Severity, evasion.RiskScore, evasion.Findings)
+	}
+}
+
+func TestSustainedRRDResourceAbuse(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+	svc := sampleService("s-rrd", "vm-rrd")
+
+	// Brief 1-sample spike must NOT trigger CPU_SUSTAINED_HIGH
+	spike := &sdk.MetricsResult{
+		CPUPercent: []sdk.ChartPoint{
+			{Ts: 1, Value: 15}, {Ts: 2, Value: 20}, {Ts: 3, Value: 99},
+			{Ts: 4, Value: 18}, {Ts: 5, Value: 15}, {Ts: 6, Value: 12},
+		},
+	}
+	r1 := AnalyzeService(svc, "debian", nil, nil, spike, nil, cfg, now)
+	if hasRule(r1.Findings, "CPU_SUSTAINED_HIGH") {
+		t.Fatalf("brief spike should not trigger CPU_SUSTAINED_HIGH: %+v", r1.Findings)
+	}
+
+	// Sustained high CPU + bandwidth + disk IO must trigger all three resource rules
+	sustained := &sdk.MetricsResult{
+		CPUPercent:  []sdk.ChartPoint{{Ts: 1, Value: 92}, {Ts: 2, Value: 95}, {Ts: 3, Value: 96}, {Ts: 4, Value: 94}},
+		NetOutBytes: []sdk.ChartPoint{{Ts: 1, Value: 12e6}, {Ts: 2, Value: 12.5e6}, {Ts: 3, Value: 13e6}, {Ts: 4, Value: 12e6}}, // ~96-104 Mbps
+		DiskIOBytes: []sdk.ChartPoint{{Ts: 1, Value: 160 << 20}, {Ts: 2, Value: 170 << 20}, {Ts: 3, Value: 165 << 20}, {Ts: 4, Value: 160 << 20}},
+	}
+	r2 := AnalyzeService(svc, "debian", nil, nil, sustained, nil, cfg, now)
+	for _, want := range []string{"CPU_SUSTAINED_HIGH", "NET_OUT_SUSTAINED_HIGH", "DISK_IO_SUSTAINED_HIGH"} {
+		if !hasRule(r2.Findings, want) {
+			t.Fatalf("expected %s for sustained load, got %+v", want, r2.Findings)
+		}
+	}
+}
+
+func TestWhitelistExemption(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+	minerBin := sigJoin("xm", "rig")
+	stratumProto := sigJoin("stratum+", "tcp")
+	out := fmt.Sprintf(`===SEC:META===
+Linux 6.1.0 x86_64
+NPROC=4
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=1
+===SEC:PANELS===
+PANEL=/etc/pve
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+900 10.0 10.0 qemu-system-x86_64 qemu-system-x86_64
+901 180.0 5.0 %s %s -o %s://pool:3333
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+SYNSENT=0
+===SEC:END===`, minerBin, minerBin, stratumProto)
+	snap, _ := ParseGuestProbe(out)
+
+	// Partial whitelist (nested_virt only): miner MUST still trigger Critical!
+	wlPartial := &WhitelistEntry{ServiceID: "s1", Scope: "nested_virt", Reason: "contracted test lab"}
+	repPartial := AnalyzeService(sampleService("s1", "vm-lab"), "debian", snap, nil, nil, wlPartial, cfg, now)
+	if !hasRule(repPartial.Findings, "MINER_PROCESS_DETECTED") || repPartial.Severity != SevCritical {
+		t.Fatalf("partial whitelist must NOT hide miner! got sev=%s score=%d findings=%+v",
+			repPartial.Severity, repPartial.RiskScore, repPartial.Findings)
+	}
+	for _, f := range repPartial.Findings {
+		if f.Category == CatNestedVirt && !f.Exempted {
+			t.Fatalf("nested_virt finding should be exempted: %+v", f)
+		}
+	}
+
+	// Full whitelist: score drops to 0 while findings stay preserved for audit transparency.
+	wlAll := &WhitelistEntry{ServiceID: "s1", Scope: "all", Reason: "internal benchmark"}
+	repAll := AnalyzeService(sampleService("s1", "vm-lab"), "debian", snap, nil, nil, wlAll, cfg, now)
+	if repAll.RiskScore != 0 || repAll.Severity != SevClean || len(repAll.Findings) == 0 {
+		t.Fatalf("full whitelist should zero score while keeping evidence, got score=%d len=%d", repAll.RiskScore, len(repAll.Findings))
+	}
+}
+
+func TestMultiStageFleetScanJob(t *testing.T) {
+	fh := withFakeHost(t)
+	cfgMap := map[string]string{
+		"alert_channel":        "ops",
+		"alert_min_level":      "high",
+		"alert_cooldown_hours": "12",
+	}
+	for i := 1; i <= 15; i++ {
+		id := fmt.Sprintf("svc-%02d", i)
+		fh.services[id] = sampleService(id, fmt.Sprintf("vm-%02d", i))
+	}
+	// Make svc-03 a miner so alert fires once (and is deduplicated by cooldown on rescan).
+	minerLine := fmt.Sprintf("---SUSPECT---\n999 ./%s -o %s://pool.xmr:3333", sigJoin("xm", "rig"), sigJoin("stratum+", "tcp"))
+	fh.guestOut["svc-03"] = GuestExecReply{
+		Exited: true,
+		Stdout: strings.Replace(cleanLinuxProbeOutput(), "---SUSPECT---", minerLine, 1),
+	}
+
+	jobID, reused, err := EnqueueFleetScan("all", "staff:admin@example.com")
+	if err != nil || reused || jobID == "" {
+		t.Fatalf("enqueue fleet scan failed: id=%s reused=%v err=%v", jobID, reused, err)
+	}
+	fh.jobs[jobID].Status = "running"
+
+	stages := 0
+	for {
+		stages++
+		resp := handle(&sdk.Request{
+			Kind:   sdk.KindJob,
+			Config: cfgMap,
+			Job:    &sdk.JobContext{ID: jobID, Kind: jobKindFleetScan, Payload: map[string]any{"mode": "all", "actor": "staff:admin@example.com"}},
+		})
+		if resp.Error != "" {
+			t.Fatalf("stage %d failed: %s", stages, resp.Error)
+		}
+		if resp.RequeueAfter == 0 {
+			if got, _ := resp.JobResult["scanned"].(int); got != 15 {
+				t.Fatalf("expected 15 scanned, got %v", resp.JobResult)
+			}
+			break
+		}
+		if stages > 10 {
+			t.Fatalf("too many stages: %d", stages)
+		}
+	}
+	if stages != 3 {
+		t.Fatalf("expected 15 VMs / 6 per stage = 3 stages, got %d", stages)
+	}
+	if len(fh.alerts) != 1 {
+		t.Fatalf("expected 1 staff alert for miner vm, got %d: %v", len(fh.alerts), fh.alerts)
+	}
+
+	// Rescanning svc-03 immediately must respect alert cooldown and NOT send a second alert.
+	svc3 := fh.services["svc-03"]
+	_, alerted, err := ScanSingleService(svc3, nil, parseSettings(cfgMap), "manual")
+	if err != nil || alerted || len(fh.alerts) != 1 {
+		t.Fatalf("expected cooldown to suppress duplicate alert, alerted=%v alerts=%d err=%v", alerted, len(fh.alerts), err)
+	}
+
+	// Terminating svc-03 cleans up sum/report/wl/cooldown keys.
+	handle(&sdk.Request{
+		Kind:    sdk.KindEvent,
+		Config:  cfgMap,
+		Service: svc3,
+		Event:   &sdk.Event{Name: sdk.EventServiceTerminated},
+	})
+	for _, pfx := range []string{prefixSummary, prefixReport, prefixWhitelist, prefixCooldown} {
+		if _, ok, _ := fh.KVGet(pfx + svc3.ID); ok {
+			t.Fatalf("expected key %s%s to be deleted on service.terminated", pfx, svc3.ID)
+		}
+	}
+}
+
+func TestAdminPageAndServicePanelActions(t *testing.T) {
+	fh := withFakeHost(t)
+	svc := sampleService("svc-ui-1", "vm-ui-1")
+	fh.services[svc.ID] = svc
+	fh.guestOut[svc.ID] = GuestExecReply{
+		Exited: true,
+		Stdout: strings.Replace(cleanLinuxProbeOutput(), "---SUSPECT---", "---SUSPECT---\n777 qemu-system-x86_64 -enable-kvm", 1),
+	}
+	cfgMap := map[string]string{"alert_channel": "ops", "auto_patrol_enabled": "true"}
+
+	// Scan via admin_page and check _ui_tab preservation.
+	resp := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Config: cfgMap,
+		Action: "scan_one",
+		Input:  map[string]string{"service_id": svc.ID, "_ui_tab": "all"},
+		Actor:  sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if resp.Error != "" || resp.Notice == nil || resp.Audit == "" {
+		t.Fatalf("scan_one failed: %+v", resp)
+	}
+	foundTabs := false
+	for _, b := range resp.Blocks {
+		if b.Type == "tabs" {
+			foundTabs = true
+			if b.ActiveTab != "all" {
+				t.Fatalf("expected active tab preserved as 'all', got %q", b.ActiveTab)
+			}
+			if len(b.Tabs) != 4 {
+				t.Fatalf("expected 4 tabs, got %d", len(b.Tabs))
+			}
+		}
+	}
+	if !foundTabs {
+		t.Fatalf("missing tabs block on admin_page")
+	}
+
+	// Power stop from admin_service_panel records audit + calls ServicePower.
+	stopResp := handle(&sdk.Request{
+		Kind:    sdk.KindAdminServicePanel,
+		Config:  cfgMap,
+		Service: svc,
+		Action:  "power_stop",
+		Actor:   sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if stopResp.Error != "" || stopResp.Audit == "" {
+		t.Fatalf("power_stop failed: %+v", stopResp)
+	}
+	if len(fh.powerCalls) != 1 || fh.powerCalls[0] != svc.ID+":stop" {
+		t.Fatalf("unexpected power calls: %v", fh.powerCalls)
+	}
+
+	// Admin JSON API check
+	apiResp := handle(&sdk.Request{
+		Kind:     sdk.KindAPI,
+		Endpoint: "overview",
+		Config:   cfgMap,
+		Actor:    sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if apiResp.StatusCode != 200 || apiResp.Data["nested_virt"] != 1 {
+		t.Fatalf("unexpected api overview: %+v", apiResp)
+	}
+
+	// Event: plugin.enabled syncs cron schedule.
+	handle(&sdk.Request{
+		Kind:   sdk.KindEvent,
+		Config: cfgMap,
+		Event:  &sdk.Event{Name: sdk.EventPluginEnabled},
+	})
+	if _, ok := fh.schedules[patrolScheduleKey]; !ok {
+		t.Fatalf("expected auto_patrol schedule to be registered on plugin.enabled")
+	}
+}
+
+func TestManifestAndZipPackageContract(t *testing.T) {
+	raw, err := os.ReadFile("plugin.json")
+	if err != nil {
+		t.Fatalf("read plugin.json: %v", err)
+	}
+	var m sdk.Manifest
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		t.Fatalf("plugin.json strict decode failed: %v", err)
+	}
+	if m.ID != "idc_vm_audit" {
+		t.Fatalf("unexpected id: %s", m.ID)
+	}
+	if m.ABI != sdk.ABIVersion {
+		t.Fatalf("unexpected abi: %d", m.ABI)
+	}
+	if !regexp.MustCompile(`^[a-z][a-z0-9_]{1,39}$`).MatchString(m.ID) {
+		t.Fatalf("invalid plugin id")
+	}
+	if !regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$`).MatchString(m.Version) {
+		t.Fatalf("invalid version: %s", m.Version)
+	}
+	if m.ClientPanel != nil || m.ClientPage != nil || m.CheckoutHook != nil || len(m.Webhooks) > 0 {
+		t.Fatalf("plugin must remain strictly admin-only")
+	}
+	if m.AdminPage == nil || m.AdminServicePanel == nil {
+		t.Fatalf("expected admin_page and admin_service_panel")
+	}
+	for _, ep := range m.APIEndpoints {
+		if ep.Scope != "admin" {
+			t.Fatalf("endpoint %s must have scope=admin, got %s", ep.Name, ep.Scope)
+		}
+	}
+
+	// If idc_vm_audit.zip exists (after build), verify archive & WASM import/export contract.
+	zipBytes, err := os.ReadFile("idc_vm_audit.zip")
+	if os.IsNotExist(err) {
+		t.Skip("idc_vm_audit.zip not yet built")
+	}
+	if err != nil {
+		t.Fatalf("read zip: %v", err)
+	}
+	if len(zipBytes) > 32<<20 {
+		t.Fatalf("zip exceeds 32 MiB limit: %d", len(zipBytes))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	entries := map[string]*zip.File{}
+	for _, f := range zr.File {
+		if strings.Contains(f.Name, `\`) {
+			t.Fatalf("zip entry uses backslash: %s", f.Name)
+		}
+		entries[f.Name] = f
+	}
+	if entries["plugin.json"] == nil || entries["plugin.wasm"] == nil {
+		t.Fatalf("zip missing plugin.json or plugin.wasm at root: %v", entries)
+	}
+	rc, err := entries["plugin.wasm"].Open()
+	if err != nil {
+		t.Fatalf("open plugin.wasm: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+	wasm, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read plugin.wasm: %v", err)
+	}
+	if len(wasm) < 8 || !bytes.Equal(wasm[:4], []byte("\x00asm")) {
+		t.Fatalf("plugin.wasm missing wasm magic header")
+	}
+	imports, exports, err := inspectWasmSections(wasm)
+	if err != nil {
+		t.Fatalf("inspect wasm sections: %v", err)
+	}
+	for _, imp := range imports {
+		if imp != "idc" && imp != "wasi_snapshot_preview1" {
+			t.Fatalf("disallowed wasm import module: %q", imp)
+		}
+	}
+	for _, need := range []string{"plugin_alloc", "plugin_handle", "_initialize"} {
+		if !exports[need] {
+			t.Fatalf("missing required wasm export: %s", need)
+		}
+	}
+}
+
+func inspectWasmSections(wasm []byte) (importMods []string, exports map[string]bool, err error) {
+	exports = map[string]bool{}
+	pos := 8
+	readULEB := func() (uint64, error) {
+		var result uint64
+		var shift uint
+		for {
+			if pos >= len(wasm) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			b := wasm[pos]
+			pos++
+			result |= uint64(b&0x7f) << shift
+			if b&0x80 == 0 {
+				return result, nil
+			}
+			shift += 7
+		}
+	}
+	readName := func() (string, error) {
+		n, err := readULEB()
+		if err != nil || pos+int(n) > len(wasm) {
+			return "", errors.New("invalid wasm name")
+		}
+		s := string(wasm[pos : pos+int(n)])
+		pos += int(n)
+		return s, nil
+	}
+	seenMod := map[string]bool{}
+	for pos < len(wasm) {
+		secID := wasm[pos]
+		pos++
+		secLen, err := readULEB()
+		if err != nil {
+			return nil, nil, err
+		}
+		secEnd := pos + int(secLen)
+		if secEnd > len(wasm) {
+			return nil, nil, errors.New("truncated wasm section")
+		}
+		switch secID {
+		case 2: // Import section
+			cnt, err := readULEB()
+			if err != nil {
+				return nil, nil, err
+			}
+			for i := uint64(0); i < cnt; i++ {
+				mod, err := readName()
+				if err != nil {
+					return nil, nil, err
+				}
+				if _, err := readName(); err != nil {
+					return nil, nil, err
+				}
+				if !seenMod[mod] {
+					seenMod[mod] = true
+					importMods = append(importMods, mod)
+				}
+				if pos >= secEnd {
+					return nil, nil, errors.New("truncated import desc")
+				}
+				kind := wasm[pos]
+				pos++
+				switch kind {
+				case 0: // func
+					_, _ = readULEB()
+				case 1: // table
+					pos++ // elemtype
+					flags, _ := readULEB()
+					_, _ = readULEB()
+					if flags&1 != 0 {
+						_, _ = readULEB()
+					}
+				case 2: // mem
+					flags, _ := readULEB()
+					_, _ = readULEB()
+					if flags&1 != 0 {
+						_, _ = readULEB()
+					}
+				case 3: // global
+					pos += 2
+				}
+			}
+		case 7: // Export section
+			cnt, err := readULEB()
+			if err != nil {
+				return nil, nil, err
+			}
+			for i := uint64(0); i < cnt; i++ {
+				name, err := readName()
+				if err != nil {
+					return nil, nil, err
+				}
+				if pos >= secEnd {
+					return nil, nil, errors.New("truncated export desc")
+				}
+				pos++ // kind
+				if _, err := readULEB(); err != nil {
+					return nil, nil, err
+				}
+				exports[name] = true
+			}
+		}
+		pos = secEnd
+	}
+	return importMods, exports, nil
+}
