@@ -53,9 +53,8 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 			return &sdk.Response{UserError: "保存白名单失败：" + err.Error()}
 		}
 		if rep, ok, _ := LoadReport(svc.ID); ok {
-			updated := AnalyzeService(svc, rep.OSFamily, rep.ProbeSnapshot, errFromString(rep.QGAError), rep.RRDSeries, wl, cfg, host.Now())
-			updated.ScannedAt = rep.ScannedAt
-			_ = SaveReport(updated)
+			ReapplyWhitelistToReport(rep, wl)
+			_ = SaveReport(rep)
 		}
 		_ = AppendIncident(IncidentRecord{
 			Kind:      "whitelist",
@@ -72,9 +71,8 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 	case "whitelist_remove":
 		_ = DeleteWhitelist(svc.ID)
 		if rep, ok, _ := LoadReport(svc.ID); ok {
-			updated := AnalyzeService(svc, rep.OSFamily, rep.ProbeSnapshot, errFromString(rep.QGAError), rep.RRDSeries, nil, cfg, host.Now())
-			updated.ScannedAt = rep.ScannedAt
-			_ = SaveReport(updated)
+			ReapplyWhitelistToReport(rep, nil)
+			_ = SaveReport(rep)
 		}
 		notice = &sdk.Notice{Tone: "info", Text: "已取消白名单豁免"}
 		audit = "vm_audit whitelist_remove " + svc.ID

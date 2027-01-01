@@ -122,16 +122,10 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 		if err := SaveWhitelist(wl); err != nil {
 			return &sdk.Response{UserError: "保存白名单失败：" + err.Error()}
 		}
-		// Immediately refresh summary whitelist badge if a report already exists.
+		// Immediately refresh report/summary exemption flags losslessly.
 		if rep, ok, _ := LoadReport(sid); ok {
-			updated := AnalyzeService(&sdk.Service{
-				ID: rep.ServiceID, Hostname: rep.Hostname, UserEmail: rep.UserEmail,
-				Node: sdk.Node{ID: rep.NodeID, Name: rep.NodeName}, VMID: rep.VMID,
-				IPv4: []string{rep.IPv4}, PlanID: rep.PlanID, PlanName: rep.PlanName,
-				VirtType: rep.VirtType, PowerState: rep.PowerState,
-			}, rep.OSFamily, rep.ProbeSnapshot, errFromString(rep.QGAError), rep.RRDSeries, wl, cfg, host.Now())
-			updated.ScannedAt = rep.ScannedAt
-			_ = SaveReport(updated)
+			ReapplyWhitelistToReport(rep, wl)
+			_ = SaveReport(rep)
 		}
 		_ = AppendIncident(IncidentRecord{
 			Kind:      "whitelist",
@@ -152,14 +146,8 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 		}
 		_ = DeleteWhitelist(sid)
 		if rep, ok, _ := LoadReport(sid); ok {
-			updated := AnalyzeService(&sdk.Service{
-				ID: rep.ServiceID, Hostname: rep.Hostname, UserEmail: rep.UserEmail,
-				Node: sdk.Node{ID: rep.NodeID, Name: rep.NodeName}, VMID: rep.VMID,
-				IPv4: []string{rep.IPv4}, PlanID: rep.PlanID, PlanName: rep.PlanName,
-				VirtType: rep.VirtType, PowerState: rep.PowerState,
-			}, rep.OSFamily, rep.ProbeSnapshot, errFromString(rep.QGAError), rep.RRDSeries, nil, cfg, host.Now())
-			updated.ScannedAt = rep.ScannedAt
-			_ = SaveReport(updated)
+			ReapplyWhitelistToReport(rep, nil)
+			_ = SaveReport(rep)
 		}
 		notice = &sdk.Notice{Tone: "info", Text: "已移除豁免规则"}
 		audit = "vm_audit whitelist_remove " + sid
@@ -226,6 +214,8 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 		activeTab = "risks"
 	case "filter_all":
 		activeTab = "all"
+	case "refresh":
+		// Clean redraw after async progress completion.
 	}
 
 	blocks := buildAdminPageBlocks(req, cfg, activeTab, inspectID)
@@ -238,7 +228,8 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 
 func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID string) []sdk.Block {
 	services, _ := listAllLiveServices()
-	summaries, _ := LoadAllSummaries()
+	allSummaries, _ := LoadAllSummaries()
+	summaries := FilterSummariesInScope(allSummaries, services, cfg)
 	whitelists, _ := LoadAllWhitelists()
 	incidents, _ := LoadIncidents()
 	stats := LoadFleetStats()
@@ -999,15 +990,4 @@ func boolZH(v bool, yes, no string) string {
 		return yes
 	}
 	return no
-}
-
-type simpleErr string
-
-func (e simpleErr) Error() string { return string(e) }
-
-func errFromString(s string) error {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	return simpleErr(s)
 }

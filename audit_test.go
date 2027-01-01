@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -30,6 +31,7 @@ type fakeHost struct {
 	guestErr    map[string]error
 	metrics     map[string]*sdk.MetricsResult
 	jobs        map[string]*sdk.Job
+	jobIdem     map[string]string
 	schedules   map[string]*sdk.Schedule
 	alerts      []string
 	audits      []string
@@ -48,6 +50,7 @@ func newFakeHost() *fakeHost {
 		guestErr:  map[string]error{},
 		metrics:   map[string]*sdk.MetricsResult{},
 		jobs:      map[string]*sdk.Job{},
+		jobIdem:   map[string]string{},
 		schedules: map[string]*sdk.Schedule{},
 	}
 }
@@ -165,12 +168,20 @@ func (f *fakeHost) ServicePower(serviceID, command string) error {
 	f.powerCalls = append(f.powerCalls, serviceID+":"+command)
 	return nil
 }
-func (f *fakeHost) JobEnqueue(kind string, payload map[string]any, serviceID, _ string, _, _, _ int) (string, error) {
+func (f *fakeHost) JobEnqueue(kind string, payload map[string]any, serviceID, idempotencyKey string, _, _, _ int) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if idempotencyKey != "" {
+		if existing, ok := f.jobIdem[idempotencyKey]; ok {
+			return existing, nil
+		}
+	}
 	f.jobSeq++
 	id := fmt.Sprintf("job-%d", f.jobSeq)
 	f.jobs[id] = &sdk.Job{ID: id, Kind: kind, Status: "queued", ServiceID: serviceID}
+	if idempotencyKey != "" {
+		f.jobIdem[idempotencyKey] = id
+	}
 	_ = payload
 	return id, nil
 }
@@ -742,6 +753,230 @@ func TestAdminPageAndServicePanelActions(t *testing.T) {
 	if _, ok := fh.schedules[patrolScheduleKey]; !ok {
 		t.Fatalf("expected auto_patrol schedule to be registered on plugin.enabled")
 	}
+}
+
+func TestNoFalsePositiveOnSubstringCollisions(t *testing.T) {
+	cfg := parseSettings(nil)
+	now := time.Now().UTC()
+
+	// Legitimate processes whose names/args contain substrings of gminer / hydra / zmap.
+	benign := `===SEC:META===
+Linux 6.1.0 x86_64
+NPROC=4
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+100 5.0 2.0 logminer /opt/oracle/bin/logminer --archive=/var/log/arch
+101 12.0 8.0 python3 /usr/bin/python3 train.py hydra.run.dir=/data/runs/01
+102 1.0 1.0 containerd-shim /usr/bin/containerd-shim -bundle /var/lib/docker/overlay2/9fzmap01/merged
+---SUSPECT---
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+TCP: inuse 10 orphan 0 tw 0
+SYNSENT=0
+===SEC:END===`
+	bsnap, err := ParseGuestProbe(benign)
+	if err != nil {
+		t.Fatalf("parse benign probe: %v", err)
+	}
+	brep := AnalyzeService(sampleService("s-benign", "vm-oracle-ml"), "debian", bsnap, nil, nil, nil, cfg, now)
+	if brep.RiskScore != 0 || brep.Severity != SevClean {
+		t.Fatalf("expected clean score for benign substring collisions, got score=%d sev=%s findings=%+v",
+			brep.RiskScore, brep.Severity, brep.Findings)
+	}
+
+	// Real executables hidden under /tmp or /usr/bin MUST still trigger Critical.
+	gm := sigJoin("g", "miner")
+	hy := sigJoin("hy", "dra")
+	zm := sigJoin("z", "map")
+	realBad := fmt.Sprintf(`===SEC:META===
+Linux 6.1.0 x86_64
+NPROC=4
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=0
+===SEC:PANELS===
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+---SUSPECT---
+400 /tmp/.cache/%s --algo ethash
+401 /usr/bin/%s -l root -P pass.txt ssh://192.0.2.1
+402 %s -p 22 198.51.100.0/24
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=0
+===SEC:SOCK===
+SYNSENT=0
+===SEC:END===`, gm, hy, zm)
+	rsnap, err := ParseGuestProbe(realBad)
+	if err != nil {
+		t.Fatalf("parse realBad probe: %v", err)
+	}
+	rrep := AnalyzeService(sampleService("s-realbad", "vm-bad-bins"), "debian", rsnap, nil, nil, nil, cfg, now)
+	if !hasRule(rrep.Findings, "MINER_PROCESS_DETECTED") || !hasRule(rrep.Findings, "SCAN_ATTACK_TOOL_ACTIVE") {
+		t.Fatalf("expected real miner + scanner bins detected, got %+v", rrep.Findings)
+	}
+}
+
+func TestWhitelistTogglePreservesWindowsAndPlanBandwidth(t *testing.T) {
+	fh := withFakeHost(t)
+	cfgMap := map[string]string{"net_out_sustained_mbps": "80", "alert_channel": "off"}
+	winSvc := sampleService("svc-win", "vm-win-20")
+	winSvc.TemplateSlug = "win2022-std"
+	winSvc.BandwidthMbps = 20 // plan threshold = 17 Mbps (< global 80 Mbps)
+	fh.services[winSvc.ID] = winSvc
+	fh.metrics[winSvc.ID] = &sdk.MetricsResult{
+		CPUPercent:  []sdk.ChartPoint{{Ts: 1, Value: 15}, {Ts: 2, Value: 18}, {Ts: 3, Value: 16}},
+		NetOutBytes: []sdk.ChartPoint{{Ts: 1, Value: 2.25e6}, {Ts: 2, Value: 2.25e6}, {Ts: 3, Value: 2.25e6}}, // 18 Mbps
+	}
+
+	rep, _, err := ScanSingleService(winSvc, nil, parseSettings(cfgMap), "manual")
+	if err != nil {
+		t.Fatalf("initial scan failed: %v", err)
+	}
+	if rep.QGAStatus != "skipped_windows" || !hasRule(rep.Findings, "NET_OUT_SUSTAINED_HIGH") {
+		t.Fatalf("expected skipped_windows + NET_OUT_SUSTAINED_HIGH, got qga=%s findings=%+v", rep.QGAStatus, rep.Findings)
+	}
+
+	// Add whitelist via admin_page then remove it; QGAStatus and plan-relative finding must stay intact.
+	handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Config: cfgMap, Action: "whitelist_save",
+		Input: map[string]string{"service_id": winSvc.ID, "scope": "resource_abuse", "reason": "burst allowed"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	afterWL, ok, _ := LoadReport(winSvc.ID)
+	if !ok || afterWL.QGAStatus != "skipped_windows" || afterWL.RiskScore != 0 {
+		t.Fatalf("after whitelist save expected skipped_windows & score=0, got %+v", afterWL)
+	}
+
+	handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Config: cfgMap, Action: "whitelist_remove",
+		Input: map[string]string{"service_id": winSvc.ID},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	afterRM, ok, _ := LoadReport(winSvc.ID)
+	if !ok || afterRM.QGAStatus != "skipped_windows" || !hasRule(afterRM.Findings, "NET_OUT_SUSTAINED_HIGH") || afterRM.RiskScore == 0 {
+		t.Fatalf("after whitelist remove expected lossless restore, got qga=%s score=%d findings=%+v",
+			afterRM.QGAStatus, afterRM.RiskScore, afterRM.Findings)
+	}
+}
+
+func TestScopeFilterExcludesOutOfScopeSummaries(t *testing.T) {
+	fh := withFakeHost(t)
+	s1 := sampleService("svc-n1", "vm-n1")
+	s1.Node = sdk.Node{ID: "node-1", Name: "pve-1"}
+	s1.PlanID = "plan-a"
+	s2 := sampleService("svc-n2", "vm-n2")
+	s2.Node = sdk.Node{ID: "node-2", Name: "pve-2"}
+	s2.PlanID = "plan-b"
+	fh.services[s1.ID] = s1
+	fh.services[s2.ID] = s2
+
+	minerLine := fmt.Sprintf("---SUSPECT---\n999 ./%s -o %s://pool.xmr:3333", sigJoin("xm", "rig"), sigJoin("stratum+", "tcp"))
+	fh.guestOut[s1.ID] = GuestExecReply{Exited: true, Stdout: strings.Replace(cleanLinuxProbeOutput(), "---SUSPECT---", minerLine, 1)}
+	fh.guestOut[s2.ID] = GuestExecReply{Exited: true, Stdout: strings.Replace(cleanLinuxProbeOutput(), "---SUSPECT---", minerLine, 1)}
+
+	allCfg := parseSettings(map[string]string{"alert_channel": "off"})
+	_, _, _ = ScanSingleService(s1, nil, allCfg, "manual")
+	_, _, _ = ScanSingleService(s2, nil, allCfg, "manual")
+
+	scopedCfg := map[string]string{"scope_nodes": "node-1", "alert_channel": "off"}
+	ov := handle(&sdk.Request{
+		Kind: sdk.KindAPI, Endpoint: "overview", Config: scopedCfg,
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1"},
+	})
+	if ov.Data["in_scope_total"] != 1 || ov.Data["audited_total"] != 1 || ov.Data["critical"] != 1 {
+		t.Fatalf("overview ignored scope_nodes filter: %+v", ov.Data)
+	}
+	fd := handle(&sdk.Request{
+		Kind: sdk.KindAPI, Endpoint: "findings", Config: scopedCfg,
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1"},
+	})
+	if fd.Data["total"] != 1 {
+		t.Fatalf("findings ignored scope_nodes filter: %+v", fd.Data)
+	}
+	pg := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Config: scopedCfg,
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1"},
+	})
+	for _, b := range pg.Blocks {
+		if b.Type == "stats" {
+			if b.Items[1].Value != "1 / 1" {
+				t.Fatalf("expected stats coverage '1 / 1', got %q", b.Items[1].Value)
+			}
+		}
+	}
+}
+
+func TestManualFleetRescanSameMinuteEnqueuesNewJob(t *testing.T) {
+	fh := withFakeHost(t)
+	j1, reused1, err := EnqueueFleetScan("all", "staff:admin@example.com")
+	if err != nil || reused1 || j1 == "" {
+		t.Fatalf("first manual enqueue failed: %s %v %v", j1, reused1, err)
+	}
+	fh.jobs[j1].Status = "succeeded"
+
+	// Same UTC minute, manual trigger must enqueue a fresh job ID.
+	j2, reused2, err := EnqueueFleetScan("all", "staff:admin@example.com")
+	if err != nil || reused2 || j2 == j1 {
+		t.Fatalf("expected new manual job in same minute, got j1=%s j2=%s reused=%v err=%v", j1, j2, reused2, err)
+	}
+	fh.jobs[j2].Status = "succeeded"
+
+	// Scheduled triggers within the same minute must remain idempotent.
+	s1, _, err := EnqueueFleetScan("risky", "schedule:auto_patrol")
+	if err != nil {
+		t.Fatalf("first schedule enqueue failed: %v", err)
+	}
+	fh.jobs[s1].Status = "succeeded"
+	s2, _, err := EnqueueFleetScan("risky", "schedule:auto_patrol")
+	if err != nil || s2 != s1 {
+		t.Fatalf("expected schedule idempotency within same minute, got s1=%s s2=%s err=%v", s1, s2, err)
+	}
+}
+
+func TestProbeScriptPureLFAndShellSyntax(t *testing.T) {
+	script := BuildGuestProbeScript()
+	if strings.Contains(script, "\r") {
+		t.Fatalf("probe script must not contain CR characters")
+	}
+	if len(script) == 0 || len(script) >= 8192 {
+		t.Fatalf("probe script length out of QGA bounds: %d", len(script))
+	}
+	if shPath := findWorkingSh(); shPath != "" {
+		cmd := exec.Command(shPath, "-n")
+		cmd.Stdin = strings.NewReader(script)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sh -n syntax check failed (%s): %v\n%s", shPath, err, string(out))
+		}
+	}
+}
+
+func findWorkingSh() string {
+	var cands []string
+	if p, err := exec.LookPath("sh"); err == nil {
+		cands = append(cands, p)
+	}
+	cands = append(cands, `C:\Program Files\Git\bin\sh.exe`, `C:\Program Files\Git\usr\bin\sh.exe`)
+	for _, c := range cands {
+		if _, err := os.Stat(c); err != nil {
+			continue
+		}
+		if err := exec.Command(c, "-c", "exit 0").Run(); err == nil {
+			return c
+		}
+	}
+	return ""
 }
 
 func TestManifestAndZipPackageContract(t *testing.T) {

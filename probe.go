@@ -13,7 +13,7 @@ import (
 func BuildGuestProbeScript() string {
 	preload := ldPreloadPath()
 	suspectRe := probeSuspectRegex()
-	return fmt.Sprintf(`LC_ALL=C
+	script := fmt.Sprintf(`LC_ALL=C
 echo "===SEC:META==="
 uname -srm 2>/dev/null
 cat /proc/uptime 2>/dev/null
@@ -32,7 +32,7 @@ echo "===SEC:VIRT==="
 echo "CPU_VIRT=$(grep -cE '(vmx|svm)' /proc/cpuinfo 2>/dev/null || echo 0)"
 echo "DETECT_VIRT=$(systemd-detect-virt 2>/dev/null || echo unknown)"
 echo "===SEC:MODS==="
-grep -E '^(kvm|kvm_intel|kvm_amd|vboxdrv|vboxnetflt|vmmon|xen|vfio|vhost_net|vhost_vsock)\b' /proc/modules 2>/dev/null | head -n 30
+grep -E '^(kvm|kvm_intel|kvm_amd|vboxdrv|vboxnetflt|vmmon|xen|vfio|vhost_net|vhost_vsock)([[:space:]]|$)' /proc/modules 2>/dev/null | head -n 30
 echo "===SEC:PANELS==="
 for p in /etc/pve /usr/local/virtualizor /usr/local/solusvm /opt/virtfusion /home/nokvm /root/oneclickvirt /etc/oneclickvirt /etc/pterodactyl /var/lib/pterodactyl; do
   [ -e "$p" ] && echo "PANEL=$p"
@@ -55,7 +55,7 @@ if [ -n "$rns" ]; then
 $ns"
     comm=$(cat "$p/comm" 2>/dev/null)
     case "$comm" in
-      systemd|init|sshd|dropbear) echo "NSINIT=$pid|$ns|$comm" ;;
+      systemd|init|sshd|sshd-*|dropbear) echo "NSINIT=$pid|$ns|$comm" ;;
     esac
   done
   nsc=$(printf '%%s\n' "$nslist" | sed '/^$/d' | sort -u | wc -l)
@@ -65,20 +65,21 @@ fi
 [ -d /var/lib/containers/storage/overlay-containers ] && echo "CLIDIR=podman:$(ls -1A /var/lib/containers/storage/overlay-containers 2>/dev/null | wc -l)"
 [ -d /var/lib/containerd/io.containerd.runtime.v2.task ] && echo "CLIDIR=containerd:$(ls -1A /var/lib/containerd/io.containerd.runtime.v2.task 2>/dev/null | wc -l)"
 echo "===SEC:PROCS==="
-if command -v ps >/dev/null 2>&1; then
-  ps -eo pid,pcpu,pmem,comm,args --sort=-pcpu 2>/dev/null | sed '1d' | head -n 35 | cut -c1-240
+ps_out=$(ps -eo pid,pcpu,pmem,comm,args --sort=-pcpu 2>/dev/null || ps -eo pid,pcpu,pmem,comm,args 2>/dev/null)
+if [ -n "$ps_out" ]; then
+  printf '%%s\n' "$ps_out" | sed '1d' | head -n 35 | cut -c1-240
 else
   for p in /proc/[0-9]*; do
     pid=${p#/proc/}
     comm=$(cat "$p/comm" 2>/dev/null) || continue
-    args=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null | cut -c1-180)
+    args=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline" | cut -c1-180)
     echo "$pid 0.0 0.0 $comm $args"
   done | head -n 40
 fi
 echo "---SUSPECT---"
 for p in /proc/[0-9]*; do
   pid=${p#/proc/}
-  args=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null | cut -c1-260)
+  args=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline" | cut -c1-260)
   [ -n "$args" ] || continue
   printf '%%s\n' "$args" | grep -iqE '%s' && echo "$pid $args"
 done | head -n 30
@@ -102,6 +103,7 @@ echo "SYNSENT=$(awk 'NR>1 && $4=="02"{c++} END{print c+0}' /proc/net/tcp /proc/n
 awk 'NR>1 && $4=="01"{split($3,a,":"); p=toupper(a[2]); if(p=="0D05"||p=="115C"||p=="15B3"||p=="1E61"||p=="386C"||p=="3861") print "STRATUM=" $3}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -n 20
 awk 'NR>1 && $4=="0A"{split($2,a,":"); p=toupper(a[2]); if(p=="1F46"||p=="0FD2"||p=="0FD3"||p=="0FD4"||p=="0FD5"||p=="2058") print "PANELPORT=" p}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u | head -n 20
 echo "===SEC:END==="`, preload, preload, suspectRe)
+	return strings.ReplaceAll(script, "\r\n", "\n")
 }
 
 // ParseGuestProbe parses the structured text emitted by BuildGuestProbeScript.

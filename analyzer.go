@@ -228,9 +228,9 @@ func AnalyzeService(
 
 	// --- In-guest checks (only when QGA probe succeeded) ---
 	if probe != nil {
-		corpus := buildProcCorpus(probe)
+		bins, argCorpus := extractProcTargets(probe)
 		// 1. Nested virtualization & reselling
-		if matched := matchAny(corpus, hypervisorSigs()); len(matched) > 0 {
+		if matched := matchExec(bins, hypervisorBinSigs(), hypervisorPrefixSigs()); len(matched) > 0 {
 			add("NESTED_KVM_ACTIVE", CatNestedVirt, SevCritical, 90,
 				"检测到活跃的嵌套虚拟化 Hypervisor 进程",
 				"命中进程: "+strings.Join(matched, ", "))
@@ -238,8 +238,11 @@ func AnalyzeService(
 
 		// Panels & guest rootfs
 		panelHits := append([]string(nil), probe.PanelMarkers...)
-		for _, p := range matchAny(corpus, panelProcSigs()) {
+		for _, p := range matchExec(bins, panelBinSigs(), nil) {
 			panelHits = append(panelHits, "proc:"+p)
+		}
+		for _, p := range matchAny(argCorpus, panelArgSigs()) {
+			panelHits = append(panelHits, "path:"+p)
 		}
 		for _, port := range probe.PanelListenPorts {
 			panelHits = append(panelHits, fmt.Sprintf("listen:%d", port))
@@ -316,10 +319,12 @@ func AnalyzeService(
 		}
 
 		// 2. Crypto mining
-		if matched := matchAny(corpus, minerSigs()); len(matched) > 0 {
+		minerHits := matchExec(bins, minerBinSigs(), nil)
+		minerHits = appendUnique(minerHits, matchAny(argCorpus, minerArgSigs())...)
+		if len(minerHits) > 0 {
 			add("MINER_PROCESS_DETECTED", CatCryptoMining, SevCritical, 92,
 				"检测到疑似恶意挖矿程序或矿池连接参数",
-				"命中特征: "+strings.Join(matched, ", "))
+				"命中特征: "+strings.Join(minerHits, ", "))
 		}
 		if len(probe.StratumConns) > 0 && (rrd.AvgCPUPct >= 50 || rrd.MaxCPUPct >= 70 || probe.VisibleCPUSum >= 50) {
 			add("MINER_STRATUM_CONN", CatCryptoMining, SevHigh, 68,
@@ -328,7 +333,7 @@ func AnalyzeService(
 		}
 
 		// 3. Network abuse & scanning
-		if matched := matchAny(corpus, scannerSigs()); len(matched) > 0 {
+		if matched := matchExec(bins, scannerBinSigs(), nil); len(matched) > 0 {
 			add("SCAN_ATTACK_TOOL_ACTIVE", CatNetworkAbuse, SevCritical, 85,
 				"检测到活跃的端口扫描或爆破发包工具",
 				"命中进程: "+strings.Join(matched, ", "))
@@ -339,9 +344,11 @@ func AnalyzeService(
 				fmt.Sprintf("SYN_SENT=%d, TCP_inuse=%d, conntrack=%d", probe.SYNSentCount, probe.TCPInUse, probe.ConntrackCount))
 		}
 		if cfg.FlagP2P {
-			if matched := matchAny(corpus, p2pSigs()); len(matched) > 0 || (strings.Contains(corpus, "aria2c") && (strings.Contains(corpus, "--bt-") || strings.Contains(corpus, "magnet:") || strings.Contains(corpus, "torrent"))) {
+			matched := matchExec(bins, p2pBinSigs(), nil)
+			ariaBT := bins["aria2c"] && (strings.Contains(argCorpus, "--bt-") || strings.Contains(argCorpus, "magnet:") || strings.Contains(argCorpus, "torrent"))
+			if len(matched) > 0 || ariaBT {
 				hits := matched
-				if strings.Contains(corpus, "aria2c") {
+				if ariaBT {
 					hits = append(hits, "aria2c(bt)")
 				}
 				add("P2P_TORRENT_ACTIVE", CatNetworkAbuse, SevMedium, 40,
@@ -430,12 +437,33 @@ func AnalyzeService(
 	}
 
 	// Aggregate score, active categories, and top finding.
+	rep.Findings = findings
+	ReapplyWhitelistToReport(rep, wl)
+	return rep
+}
+
+// ReapplyWhitelistToReport losslessly re-evaluates exemption flags, score,
+// severity, categories, top rule, and formatted summary over existing findings
+// without losing template OS family, plan bandwidth, or slimmed probe state.
+func ReapplyWhitelistToReport(rep *AuditReport, wl *WhitelistEntry) {
+	if rep == nil {
+		return
+	}
+	if wl != nil {
+		rep.Whitelisted = true
+		rep.WhitelistScope = firstNonEmpty(wl.Scope, "all")
+	} else {
+		rep.Whitelisted = false
+		rep.WhitelistScope = ""
+	}
 	score := 0
 	catSet := map[string]bool{}
 	topScore := -1
 	topTitle := ""
 	activeCount := 0
-	for _, f := range findings {
+	for i := range rep.Findings {
+		f := &rep.Findings[i]
+		f.Exempted = isExempted(wl, *f)
 		if f.Score > 0 && !f.Exempted {
 			score += f.Score
 			catSet[f.Category] = true
@@ -455,14 +483,12 @@ func AnalyzeService(
 	}
 	sort.Strings(cats)
 
-	rep.Findings = findings
 	rep.RiskScore = score
 	rep.Severity = severityFromScore(score)
 	rep.Categories = cats
 	rep.TopRuleTitle = topTitle
 	rep.FindingCount = activeCount
 	rep.ProbeSummary = FormatProbeSummary(rep)
-	return rep
 }
 
 func isExempted(wl *WhitelistEntry, f AuditFinding) bool {
@@ -483,19 +509,136 @@ func isExempted(wl *WhitelistEntry, f AuditFinding) bool {
 	}
 }
 
-func buildProcCorpus(p *GuestProbeSnapshot) string {
-	var b strings.Builder
-	for _, s := range p.SuspectProcs {
-		b.WriteString(strings.ToLower(s))
-		b.WriteByte('\n')
+func extractProcTargets(p *GuestProbeSnapshot) (map[string]bool, string) {
+	bins := map[string]bool{}
+	var argsBuf strings.Builder
+	addLine := func(cmdline string) {
+		low := strings.ToLower(strings.TrimSpace(cmdline))
+		if low == "" {
+			return
+		}
+		argsBuf.WriteString(low)
+		argsBuf.WriteByte('\n')
+		collectExecTokens(bins, strings.Fields(low))
 	}
 	for _, pr := range p.TopProcs {
-		b.WriteString(strings.ToLower(pr.Comm))
-		b.WriteByte(' ')
-		b.WriteString(strings.ToLower(pr.Args))
-		b.WriteByte('\n')
+		if b := cleanBinToken(pr.Comm); b != "" {
+			bins[b] = true
+		}
+		addLine(pr.Args)
 	}
-	return b.String()
+	for _, s := range p.SuspectProcs {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			continue
+		}
+		// Strip leading "<pid> " emitted by the probe script.
+		if sp := strings.IndexByte(t, ' '); sp > 0 && isAllDigits(t[:sp]) {
+			t = strings.TrimSpace(t[sp+1:])
+		}
+		addLine(t)
+	}
+	return bins, argsBuf.String()
+}
+
+func collectExecTokens(bins map[string]bool, tokens []string) {
+	wrappers := map[string]bool{
+		"sudo": true, "nohup": true, "nice": true, "ionice": true,
+		"setsid": true, "env": true, "timeout": true, "strace": true, "exec": true,
+	}
+	shells := map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true}
+	for i := 0; i < len(tokens); i++ {
+		tok := strings.Trim(tokens[i], `"'();&|`)
+		if tok == "" {
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			// For timeout/nice/etc., continue scanning for the actual executable.
+			continue
+		}
+		if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "/") && !strings.HasPrefix(tok, ".") {
+			continue
+		}
+		base := cleanBinToken(tok)
+		if base == "" {
+			continue
+		}
+		if wrappers[base] {
+			continue
+		}
+		if shells[base] {
+			// Handle "sh -c '<inner command>'"
+			if i+2 < len(tokens) && tokens[i+1] == "-c" {
+				inner := strings.Join(tokens[i+2:], " ")
+				inner = strings.Trim(inner, `"'`)
+				collectExecTokens(bins, strings.Fields(inner))
+			}
+			return
+		}
+		bins[base] = true
+		return
+	}
+}
+
+func cleanBinToken(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.Trim(s, `"'()[]{}.,:;`)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.TrimRight(s, ":")
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func matchExec(bins map[string]bool, exact, prefixes []string) []string {
+	var hits []string
+	seen := map[string]bool{}
+	for _, name := range exact {
+		ln := strings.ToLower(name)
+		if bins[ln] && !seen[ln] {
+			seen[ln] = true
+			hits = append(hits, name)
+		}
+	}
+	for _, pfx := range prefixes {
+		lp := strings.ToLower(pfx)
+		for b := range bins {
+			if strings.HasPrefix(b, lp) && !seen[b] {
+				seen[b] = true
+				hits = append(hits, b)
+			}
+		}
+	}
+	sort.Strings(hits)
+	return hits
+}
+
+func appendUnique(dst []string, more ...string) []string {
+	seen := make(map[string]bool, len(dst)+len(more))
+	for _, s := range dst {
+		seen[s] = true
+	}
+	for _, s := range more {
+		if !seen[s] {
+			seen[s] = true
+			dst = append(dst, s)
+		}
+	}
+	return dst
 }
 
 func matchAny(corpus string, needles []string) []string {

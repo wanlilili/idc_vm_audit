@@ -75,6 +75,46 @@ func (s Settings) InScope(svc *sdk.Service) bool {
 	return true
 }
 
+// SummaryInScope checks whether a persisted audit summary remains within the
+// active node/plan scope (and still exists in liveByID when provided).
+func (s Settings) SummaryInScope(sm AuditSummary, liveByID map[string]*sdk.Service) bool {
+	if sm.ServiceID == "" {
+		return false
+	}
+	if liveByID != nil {
+		svc, ok := liveByID[sm.ServiceID]
+		if !ok || !s.InScope(svc) {
+			return false
+		}
+	}
+	if len(s.ScopeNodes) > 0 && !s.ScopeNodes[sm.NodeID] {
+		return false
+	}
+	if sm.PlanID != "" && s.ExcludePlans[sm.PlanID] {
+		return false
+	}
+	return true
+}
+
+// FilterSummariesInScope drops summaries belonging to terminated, missing, or
+// currently excluded nodes/plans so dashboard KPIs and APIs stay consistent.
+func FilterSummariesInScope(summaries []AuditSummary, services []sdk.Service, cfg Settings) []AuditSummary {
+	var liveByID map[string]*sdk.Service
+	if services != nil {
+		liveByID = make(map[string]*sdk.Service, len(services))
+		for i := range services {
+			liveByID[services[i].ID] = &services[i]
+		}
+	}
+	out := make([]AuditSummary, 0, len(summaries))
+	for _, sm := range summaries {
+		if cfg.SummaryInScope(sm, liveByID) {
+			out = append(out, sm)
+		}
+	}
+	return out
+}
+
 func parseCSVSet(raw string) map[string]bool {
 	out := map[string]bool{}
 	for _, part := range strings.Split(raw, ",") {

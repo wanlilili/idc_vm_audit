@@ -120,8 +120,9 @@ func handleAdminAPI(req *sdk.Request, cfg Settings) *sdk.Response {
 	}
 	switch req.Endpoint {
 	case "overview":
-		sums, _ := LoadAllSummaries()
 		services, _ := listAllLiveServices()
+		allSums, _ := LoadAllSummaries()
+		sums := FilterSummariesInScope(allSums, services, cfg)
 		inScope := 0
 		for i := range services {
 			if cfg.InScope(&services[i]) {
@@ -160,7 +161,9 @@ func handleAdminAPI(req *sdk.Request, cfg Settings) *sdk.Response {
 		}
 
 	case "findings":
-		sums, _ := LoadAllSummaries()
+		services, _ := listAllLiveServices()
+		allSums, _ := LoadAllSummaries()
+		sums := FilterSummariesInScope(allSums, services, cfg)
 		minLevel := firstNonEmpty(req.Input["min_level"], "low")
 		cat := strings.TrimSpace(req.Input["category"])
 		nodeID := strings.TrimSpace(req.Input["node_id"])

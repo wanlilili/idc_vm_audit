@@ -178,14 +178,20 @@ func EnqueueFleetScan(mode, actorLabel string) (string, bool, error) {
 	if mode != "risky" {
 		mode = "all"
 	}
+	if acq, tok, _, lerr := host.LockAcquire("lock:enqueue_fleet", 10); lerr == nil && acq {
+		defer func() { _, _ = host.LockRelease("lock:enqueue_fleet", tok) }()
+	}
 	st := LoadFleetStats()
 	if st.ActiveJobID != "" {
 		if j, err := host.JobGet(st.ActiveJobID); err == nil && j != nil && (j.Status == "queued" || j.Status == "running") {
 			return j.ID, true, nil
 		}
 	}
-	bucket := host.Now().UTC().Format("200601021504")
-	idem := fmt.Sprintf("fleet:%s:%s", mode, bucket)
+	idem := ""
+	if strings.HasPrefix(actorLabel, "schedule:") {
+		bucket := host.Now().UTC().Format("200601021504")
+		idem = fmt.Sprintf("fleet:%s:%s", mode, bucket)
+	}
 	jobID, err := host.JobEnqueue(jobKindFleetScan, map[string]any{
 		"mode":  mode,
 		"actor": actorLabel,

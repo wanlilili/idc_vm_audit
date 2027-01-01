@@ -15,9 +15,17 @@ func ldPreloadPath() string {
 	return sigJoin("/etc/ld.so.", "preload")
 }
 
-func hypervisorSigs() []string {
+// hypervisorPrefixSigs match executable basenames by prefix (e.g. qemu-system-x86_64).
+func hypervisorPrefixSigs() []string {
 	return []string{
 		sigJoin("qemu-", "system-"),
+	}
+}
+
+// hypervisorBinSigs match exact executable basenames or comm names.
+func hypervisorBinSigs() []string {
+	return []string{
+		sigJoin("qemu-", "system"),
 		sigJoin("fire", "cracker"),
 		sigJoin("cloud-", "hypervisor"),
 		sigJoin("vbox", "headless"),
@@ -25,19 +33,29 @@ func hypervisorSigs() []string {
 	}
 }
 
-func panelProcSigs() []string {
+func panelBinSigs() []string {
 	return []string{
 		sigJoin("pve", "proxy"),
 		sigJoin("pve", "daemon"),
-		sigJoin("virtu", "alizor"),
-		sigJoin("solus", "vm"),
+		sigJoin("virtualizor", "-agent"),
+		sigJoin("solusvm", "-agent"),
 		sigJoin("virt", "fusion"),
 		sigJoin("no", "kvm"),
 		sigJoin("oneclick", "virt"),
 	}
 }
 
-func minerSigs() []string {
+func panelArgSigs() []string {
+	return []string{
+		sigJoin("/usr/local/", "virtualizor"),
+		sigJoin("/usr/local/", "solusvm"),
+		sigJoin("/opt/", "virtfusion"),
+		sigJoin("/home/", "nokvm"),
+		sigJoin("oneclick", "virt"),
+	}
+}
+
+func minerBinSigs() []string {
 	return []string{
 		sigJoin("xm", "rig"),
 		sigJoin("miner", "d"),
@@ -50,15 +68,20 @@ func minerSigs() []string {
 		sigJoin("eth", "miner"),
 		sigJoin("kdev", "tmpfsi"),
 		sigJoin("kin", "sing"),
-		sigJoin("c3", "pool"),
-		sigJoin("monero", "ocean"),
+	}
+}
+
+func minerArgSigs() []string {
+	return []string{
+		sigJoin("c3", "pool."),
+		sigJoin("monero", "ocean."),
 		sigJoin("stratum+", "tcp"),
 		sigJoin("stratum+", "ssl"),
 		sigJoin("--algo=", "rx/"),
 	}
 }
 
-func scannerSigs() []string {
+func scannerBinSigs() []string {
 	return []string{
 		sigJoin("mass", "can"),
 		sigJoin("z", "map"),
@@ -71,7 +94,7 @@ func scannerSigs() []string {
 	}
 }
 
-func p2pSigs() []string {
+func p2pBinSigs() []string {
 	return []string{
 		sigJoin("qbittorrent-", "nox"),
 		sigJoin("transmission-", "daemon"),
@@ -80,26 +103,23 @@ func p2pSigs() []string {
 	}
 }
 
+// probeSuspectRegex builds a POSIX ERE filter for /proc/[0-9]*/cmdline.
+// False-positive pruning happens precisely in analyzer.go via executable
+// basename/token boundary matching.
 func probeSuspectRegex() string {
 	var parts []string
-	for _, s := range []string{
-		sigJoin("qemu-", "system"),
-		sigJoin("fire", "cracker"),
-		sigJoin("cloud-", "hypervisor"),
-		sigJoin("vbox", "headless"),
-		sigJoin("bhy", "ve"),
-		sigJoin("libvirt", "d"),
-	} {
-		parts = append(parts, s)
-	}
-	parts = append(parts, panelProcSigs()...)
+	parts = append(parts, hypervisorBinSigs()...)
+	parts = append(parts, sigJoin("libvirt", "d"))
+	parts = append(parts, panelBinSigs()...)
+	parts = append(parts, panelArgSigs()...)
 	parts = append(parts, sigJoin("win", "gs"))
-	for _, s := range minerSigs() {
+	parts = append(parts, minerBinSigs()...)
+	for _, s := range minerArgSigs() {
 		parts = append(parts, strings.ReplaceAll(s, "+", `\+`))
 	}
-	parts = append(parts, scannerSigs()...)
+	parts = append(parts, scannerBinSigs()...)
 	parts = append(parts, sigJoin("nm", "ap "))
-	parts = append(parts, p2pSigs()...)
+	parts = append(parts, p2pBinSigs()...)
 	parts = append(parts, sigJoin("aria2c.*", "(--bt-|torrent|magnet:)"))
 	return strings.Join(parts, "|")
 }
