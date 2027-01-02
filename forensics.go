@@ -2,11 +2,63 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/wanlilili/idc_vm_audit/pkg/pluginsdk"
 )
+
+var rePVEAPIURL = regexp.MustCompile(`(https?://)?(?:\[[0-9a-fA-F:]+\]|\d{1,3}(?:\.\d{1,3}){3}|[a-zA-Z0-9.-]+):8006`)
+
+// scrubNodeAPIURL masks internal/dedicated-line PVE API endpoints in operator-facing diagnostics.
+func scrubNodeAPIURL(raw string) string {
+	return rePVEAPIURL.ReplaceAllStringFunc(raw, func(m string) string {
+		if strings.HasPrefix(strings.ToLower(m), "http") {
+			return "https://<节点PVE专线API>:8006"
+		}
+		return "<节点PVE专线API>:8006"
+	})
+}
+
+// fixPVELatin1UTF8 reverses Proxmox VE 9.x Perl exec-status double-encoding
+// where raw UTF-8 stdout bytes are emitted as Latin-1 runes (U+0080..U+00FF).
+func fixPVELatin1UTF8(s string) string {
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	changed := false
+	for i, line := range lines {
+		hasHigh := false
+		hasWide := false
+		for _, r := range line {
+			if r > 0xFF {
+				hasWide = true
+				break
+			}
+			if r >= 0x80 {
+				hasHigh = true
+			}
+		}
+		if !hasHigh || hasWide {
+			continue
+		}
+		buf := make([]byte, 0, len(line))
+		for _, r := range line {
+			buf = append(buf, byte(r))
+		}
+		if utf8.Valid(buf) {
+			lines[i] = string(buf)
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return strings.Join(lines, "\n")
+}
 
 // NormalizeDeepScope restricts on-demand live forensics to 5 fixed read-only scopes.
 func NormalizeDeepScope(raw string) string {
@@ -18,14 +70,13 @@ func NormalizeDeepScope(raw string) string {
 	}
 }
 
-// BuildDeepForensicsScript returns a pure read-only, sub-second POSIX /bin/sh
-// script (<7.5 KiB) with zero arbitrary user input interpolation, zero O(N^2)
-// /proc loops, zero cross-mount /proc/*/root reads, socket-gated container CLIs
-// (never triggering Ubuntu Snap LXD cold activation), and zero reverse-DNS waits.
+// BuildDeepForensicsScript returns a pure 7-bit ASCII, read-only, sub-second
+// POSIX /bin/sh script (<7.5 KiB) so PVE 9.x Perl QMPClient never hits the
+// wide-character syswrite timeout. All Chinese labels are rendered in Go.
 func BuildDeepForensicsScript(scope string) string {
 	sc := NormalizeDeepScope(scope)
 	var b strings.Builder
-	b.WriteString(`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+	b.WriteString(`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/incus/bin
 LC_ALL=C
 HOME=/root
 export LC_ALL PATH HOME
@@ -41,13 +92,13 @@ fi
 
 	if sc == "all" || sc == "procs" {
 		b.WriteString(`echo "===DEEP:PROCS==="
-echo "[高占用进程 TOP 35]"
+echo "@@HDR:TOP_PROCS@@"
 ($TMO ps -eo pid,ppid,user,pcpu,pmem,etime,comm,args --sort=-pcpu 2>/dev/null || $TMO ps -eo pid,ppid,user,comm,args 2>/dev/null) | awk -v sp="$SELF_PID" 'NR==1||($1!=sp&&$2!=sp&&index($0,"===DEEP:")==0)' | head -n 36 | cut -c1-220
 echo ""
-echo "[进程树]"
+echo "@@HDR:PROC_TREE@@"
 ($TMO ps -eo pid,ppid,user,comm,args --forest 2>/dev/null || $TMO ps -ef 2>/dev/null) | awk -v sp="$SELF_PID" 'NR==1||($1!=sp&&$2!=sp&&index($0,"===DEEP:")==0)' | head -n 65 | cut -c1-200
 echo ""
-echo "[真实可执行文件路径 /proc/*/exe]"
+echo "@@HDR:PROC_EXE@@"
 $TMO ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v sp="$SELF_PID" '
 {
   idx=index($0," -> "); if(idx==0) next
@@ -57,7 +108,7 @@ $TMO ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v sp="$SELF_PID" '
   if(tgt~/\(deleted\)|^\/(tmp|var\/tmp|dev\/shm|run|root|home|opt)\//){if(pc<25)pri[++pc]=pid " -> " tgt}
   else if(nc<15){norm[++nc]=pid " -> " tgt}
 }
-END{for(i=1;i<=pc;i++)print "[重点] " pri[i];for(i=1;i<=nc;i++)print norm[i]}'
+END{for(i=1;i<=pc;i++)print "[KEY] " pri[i];for(i=1;i<=nc;i++)print norm[i]}'
 `)
 	}
 
@@ -98,7 +149,7 @@ if [ -d /var/lib/containers/storage/overlay-containers ] && command -v podman >/
   $TMO podman ps -a 2>/dev/null | head -n 35
   echo ""
 fi
-echo "[子命名空间客机直读（不可伪造）]"
+echo "@@HDR:NS_GUESTS@@"
 rns=$(readlink /proc/1/ns/pid 2>/dev/null || ls -l /proc/1/ns/pid 2>/dev/null | sed 's/.* -> //')
 if [ -n "$rns" ]; then
   { $TMO ls -l /proc/[0-9]*/ns/pid 2>/dev/null; echo "---PS---"; ($TMO ps -eo pid,ppid,user,pcpu,pmem,etime,comm,args 2>/dev/null || $TMO ps -ef 2>/dev/null); } | awk -v rns="$rns" -v sp="$SELF_PID" '
@@ -117,21 +168,21 @@ if [ -n "$rns" ]; then
     if(pid in p2n){ns=p2n[pid];if(scnt[ns]<10){scnt[ns]++;sl[ns,scnt[ns]]=substr($0,1,150)}}
   }
   END{
-    if(nsc==0){print "（未发现独立子 PID 命名空间）";exit}
+    if(nsc==0){print "@@NS_NONE@@";exit}
     lim=(nsc>20?20:nsc)
-    print "共发现 " nsc " 个独立子 PID 命名空间（显示前 " lim " 个）："
+    print "@@NS_SUMMARY@@|" nsc "|" lim
     for(i=1;i<=lim;i++){
       ns=ord[i]
-      print "小鸡/容器 #" i " | 命名空间=" ns " | 进程数=" cnt[ns]
+      print "@@NS_BOX@@|" i "|" ns "|" cnt[ns]
       for(j=1;j<=scnt[ns];j++) print "  " sl[ns,j]
     }
   }'
 fi
 echo ""
-echo "[客机目录清单]"
+echo "@@HDR:GUEST_DIRS@@"
 for d in /var/lib/incus/containers /var/lib/lxc /var/snap/lxd/common/lxd/containers /var/lib/lxd/containers /var/lib/libvirt/images; do
   if [ -d "$d" ]; then
-    echo "目录 $d:"
+    echo "@@DIR@@|$d"
     $TMO ls -lh "$d" 2>/dev/null | head -n 25
   fi
 done
@@ -140,34 +191,36 @@ done
 
 	if sc == "all" || sc == "net" {
 		b.WriteString(`echo "===DEEP:NET==="
-echo "[网卡与IP]"
+echo "@@HDR:NET_IF@@"
 (command -v ip >/dev/null 2>&1 && ($TMO ip -br addr 2>/dev/null || $TMO ip addr 2>/dev/null)) || $TMO ifconfig 2>/dev/null | head -n 45
 echo ""
-echo "[监听端口与归属进程]"
+echo "@@HDR:NET_LISTEN@@"
 ($TMO ss -tulnp 2>/dev/null || $TMO netstat -tulnp 2>/dev/null) | head -n 55 | cut -c1-200
 echo ""
-echo "[活跃外连连接抽样]"
+echo "@@HDR:NET_CONN@@"
 ($TMO ss -tn state established state syn-sent 2>/dev/null || $TMO netstat -tn 2>/dev/null) | head -n 35
 echo ""
-echo "[完整 NAT 转发规则]"
+echo "@@HDR:NET_NAT@@"
 command -v iptables >/dev/null 2>&1 && { echo "--- iptables -t nat -S ---"; ($TMO iptables -w 1 -t nat -S 2>/dev/null || $TMO iptables -t nat -S 2>/dev/null) | head -n 70; }
 command -v nft >/dev/null 2>&1 && { echo "--- nft list ruleset (dnat/masq) ---"; ($TMO nft -nn list ruleset 2>/dev/null || $TMO nft list ruleset 2>/dev/null) | grep -iE 'table|chain|dnat|masq|forward' | head -n 80; }
+echo "--- incus/lxd forkproxy ---"
+($TMO ps -eo args 2>/dev/null || $TMO ps -ef 2>/dev/null) | grep '[f]orkproxy' | head -n 45
 `)
 	}
 
 	if sc == "all" || sc == "persist" {
 		b.WriteString(`echo "===DEEP:PERSIST==="
-echo "[运行中系统服务]"
+echo "@@HDR:SERVICES@@"
 if command -v systemctl >/dev/null 2>&1; then
   $TMO systemctl list-units --type=service --state=running --no-pager --no-legend --plain 2>/dev/null | head -n 45
 elif command -v rc-status >/dev/null 2>&1; then
   $TMO rc-status 2>/dev/null | head -n 40
 fi
 echo ""
-echo "[定时任务 /etc/crontab 与 /etc/cron.d]"
+echo "@@HDR:CRON@@"
 grep -hvE '^[[:space:]]*(#|$)' /etc/crontab /etc/cron.d/* 2>/dev/null | head -n 35
 echo ""
-echo "[当前登录与最近 SSH 登录记录]"
+echo "@@HDR:LOGINS@@"
 ($TMO w -i 2>/dev/null || $TMO w 2>/dev/null) | head -n 15
 echo "---"
 ($TMO last -n 15 -i 2>/dev/null || $TMO last -n 15 2>/dev/null) | head -n 20
@@ -205,9 +258,10 @@ func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope strin
 		vmLabel = firstNonEmpty(svc.Hostname, svc.ID, vmLabel)
 		vmid = svc.VMID
 	}
+	scrubbed := scrubNodeAPIURL(raw)
 	diag := &DeepForensicsDiagnosis{
 		Scope:      sc,
-		RawError:   clipRunes(raw, 280),
+		RawError:   clipRunes(scrubbed, 280),
 		OccurredAt: now.UTC().Format("2006-01-02T15:04:05Z"),
 	}
 
@@ -246,6 +300,8 @@ func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope strin
 	case (strings.Contains(low, "guest-exec") && strings.Contains(low, "timeout")) ||
 		(strings.Contains(low, "qmp command 'guest-") && strings.Contains(low, "timeout")) ||
 		(strings.Contains(low, "qga command") && strings.Contains(low, "timeout")) ||
+		(strings.Contains(low, "/agent/exec") && (strings.Contains(low, "context deadline exceeded") || strings.Contains(low, "timeout")) &&
+			!strings.Contains(low, "dial tcp") && !strings.Contains(low, "connection refused") && !strings.Contains(low, "no route") && !strings.Contains(low, "tls:")) ||
 		strings.Contains(low, "未返回取证输出") || strings.Contains(low, "客机探针执行异常"):
 		diag.Kind = "guest_qga_timeout"
 		diag.MotherNodeReachable = true
@@ -287,7 +343,7 @@ func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope strin
 	default:
 		diag.Kind = "node_unreachable"
 		diag.MotherNodeReachable = false
-		diag.ShortNotice = fmt.Sprintf("未能连接到节点或执行前置校验失败（%s）。", clipRunes(raw, 120))
+		diag.ShortNotice = fmt.Sprintf("未能连接到节点或执行前置校验失败（%s）。", clipRunes(scrubbed, 120))
 		diag.Title = "节点或 API 前置调用异常"
 		diag.Detail = "本次错误未携带母鸡 PVE 返回的 QGA 状态码，可能是节点链路抖动、熔断器打开或服务状态变更。请稍后重试或检查节点在线状态。"
 	}
@@ -309,8 +365,59 @@ func deepSectionTitle(key string) string {
 	}
 }
 
+func translateDeepForensicsLine(line string) string {
+	switch line {
+	case "@@HDR:TOP_PROCS@@":
+		return "[高占用进程 TOP 35]"
+	case "@@HDR:PROC_TREE@@":
+		return "[进程树]"
+	case "@@HDR:PROC_EXE@@":
+		return "[真实可执行文件路径 /proc/*/exe]"
+	case "@@HDR:NS_GUESTS@@":
+		return "[子命名空间客机直读（不可伪造）]"
+	case "@@NS_NONE@@":
+		return "（未发现独立子 PID 命名空间）"
+	case "@@HDR:GUEST_DIRS@@":
+		return "[客机目录清单]"
+	case "@@HDR:NET_IF@@":
+		return "[网卡与IP]"
+	case "@@HDR:NET_LISTEN@@":
+		return "[监听端口与归属进程]"
+	case "@@HDR:NET_CONN@@":
+		return "[活跃外连连接抽样]"
+	case "@@HDR:NET_NAT@@":
+		return "[完整 NAT 转发规则（含 iptables / nftables / Incus forkproxy）]"
+	case "@@HDR:SERVICES@@":
+		return "[运行中系统服务]"
+	case "@@HDR:CRON@@":
+		return "[定时任务 /etc/crontab 与 /etc/cron.d]"
+	case "@@HDR:LOGINS@@":
+		return "[当前登录与最近 SSH 登录记录]"
+	}
+	if strings.HasPrefix(line, "[KEY] ") {
+		return "[重点] " + strings.TrimPrefix(line, "[KEY] ")
+	}
+	if strings.HasPrefix(line, "@@NS_SUMMARY@@|") {
+		parts := strings.SplitN(strings.TrimPrefix(line, "@@NS_SUMMARY@@|"), "|", 2)
+		if len(parts) == 2 {
+			return fmt.Sprintf("共发现 %s 个独立子 PID 命名空间（显示前 %s 个）：", parts[0], parts[1])
+		}
+	}
+	if strings.HasPrefix(line, "@@NS_BOX@@|") {
+		parts := strings.SplitN(strings.TrimPrefix(line, "@@NS_BOX@@|"), "|", 3)
+		if len(parts) == 3 {
+			return fmt.Sprintf("小鸡/容器 #%s | 命名空间=%s | 进程数=%s", parts[0], parts[1], parts[2])
+		}
+	}
+	if strings.HasPrefix(line, "@@DIR@@|") {
+		return "目录 " + strings.TrimPrefix(line, "@@DIR@@|") + ":"
+	}
+	return line
+}
+
 // ParseDeepForensics parses structured ===DEEP:<KEY>=== output into a record.
 func ParseDeepForensics(svc *sdk.Service, scope, actor, stdout string, now time.Time) *DeepForensicsRecord {
+	stdout = fixPVELatin1UTF8(stdout)
 	rec := &DeepForensicsRecord{
 		ServiceID:  svc.ID,
 		Hostname:   svc.Hostname,
@@ -348,7 +455,7 @@ func ParseDeepForensics(svc *sdk.Service, scope, actor, stdout string, now time.
 		if strings.Contains(line, "===DEEP:") {
 			continue
 		}
-		bufs[cur] = append(bufs[cur], line)
+		bufs[cur] = append(bufs[cur], translateDeepForensicsLine(line))
 	}
 
 	for _, key := range order {

@@ -9,6 +9,7 @@ import (
 var (
 	reNFTDNAT      = regexp.MustCompile(`(?i)\b(tcp|udp)\s+dport\s+(\d+(?:\s*-\s*\d+)?)\s+dnat(?:\s+ip6?)?\s+to\s+([0-9a-fA-F.:[\]-]+:\d+|\S+)`)
 	reIPTablesDNAT = regexp.MustCompile(`(?i)-p\s+(tcp|udp)\b.*?(?:--dport|--dports)\s+(\d+(?::\d+)?).*?-j\s+DNAT\s+--to-destination\s+(\S+)`)
+	reForkproxy    = regexp.MustCompile(`(?i)\bforkproxy\b.*?\b(tcp|udp):(?:\[[^\]]*\]|[^:\s]*):(\d+)\s+\d+\s+\d+\s+(tcp|udp):([0-9.]+:\d+)`)
 )
 
 func portPurposeLabel(dest string) string {
@@ -55,6 +56,14 @@ func parseNATRule(raw string) (key, line string, ok bool) {
 		line = fmt.Sprintf("公网 %s %s 端口 ──转发至──▶ 内部地址 %s%s", proto, extPort, dest, portPurposeLabel(dest))
 		return key, line, true
 	}
+	if m := reForkproxy.FindStringSubmatch(t); len(m) == 5 {
+		proto := strings.ToUpper(m[1])
+		extPort := m[2]
+		dest := m[4]
+		key = proto + "|" + extPort + "|" + dest
+		line = fmt.Sprintf("公网 %s %s 端口 ──转发至──▶ 内部地址 %s%s", proto, extPort, dest, portPurposeLabel(dest))
+		return key, line, true
+	}
 	return "", "", false
 }
 
@@ -88,6 +97,9 @@ func DecodeUniqueNATRules(lines []string, limit int) []string {
 func explainRulePlainly(f AuditFinding, s *GuestProbeSnapshot) string {
 	switch f.RuleID {
 	case "RESELL_PANEL_DETECTED":
+		if strings.Contains(f.Evidence, "incudal") {
+			return "检测到 IncuDal 容器分销被控端 /etc/incudal-agent，常见于自动化 NAT 小鸡售卖平台。"
+		}
 		if strings.Contains(f.Evidence, "/var/lib/incus/containers") {
 			return "系统在客机硬盘上发现了 Incus（LXD 分支，常见于 OneClickVirt / NAT 开小鸡脚本）的独立系统容器目录，里面存放着多台独立子系统的文件系统。"
 		}

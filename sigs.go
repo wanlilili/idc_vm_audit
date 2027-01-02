@@ -59,6 +59,8 @@ func panelBinSigs() []string {
 		sigJoin("oneclick", "virt"),
 		sigJoin("nova-", "compute"),
 		sigJoin("cloudstack-", "agent"),
+		sigJoin("incudal", "-agent"),
+		sigJoin("incus-v6-", "guardian.sh"),
 	}
 }
 

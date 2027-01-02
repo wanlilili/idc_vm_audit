@@ -24,110 +24,96 @@ uname -srm 2>/dev/null
 cat /proc/uptime 2>/dev/null
 cat /proc/loadavg 2>/dev/null
 echo "NPROC=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"
-p_cnt=0; for _p in /proc/[0-9]*; do [ -d "$_p" ] && p_cnt=$((p_cnt+1)); done
+p_cnt=0;for _p in /proc/[0-9]*;do [ -d "$_p" ]&&p_cnt=$((p_cnt+1));done
 echo "PROCCNT=$p_cnt"
-awk -F: '$3==0 && $1!="root" && $1!="toor"{print "UID0=" $1}' /etc/passwd 2>/dev/null | head -n 5
-if [ -s %s ]; then
-  echo "LDPRELOAD=NONEMPTY"
-  head -n 5 %s 2>/dev/null
-else
-  echo "LDPRELOAD=EMPTY"
-fi
+awk -F: '$3==0&&$1!="root"&&$1!="toor"{print "UID0="$1}' /etc/passwd 2>/dev/null|head -n 5
+if [ -s %s ];then echo "LDPRELOAD=NONEMPTY";head -n 5 %s 2>/dev/null;else echo "LDPRELOAD=EMPTY";fi
 echo "===SEC:VIRT==="
-[ -e /dev/kvm ] && echo "DEV_KVM=1" || echo "DEV_KVM=0"
-[ -e /dev/vboxdrv ] && echo "DEV_VBOX=1" || echo "DEV_VBOX=0"
-[ -e /dev/net/tun ] && echo "DEV_TUN=1" || echo "DEV_TUN=0"
-echo "CPU_VIRT=$(grep -cE '(vmx|svm)' /proc/cpuinfo 2>/dev/null || echo 0)"
-echo "DETECT_VIRT=$($TMO systemd-detect-virt 2>/dev/null || echo unknown)"
+[ -e /dev/kvm ]&&echo "DEV_KVM=1"||echo "DEV_KVM=0"
+[ -e /dev/vboxdrv ]&&echo "DEV_VBOX=1"||echo "DEV_VBOX=0"
+[ -e /dev/net/tun ]&&echo "DEV_TUN=1"||echo "DEV_TUN=0"
+echo "CPU_VIRT=$(grep -cE '(vmx|svm)' /proc/cpuinfo 2>/dev/null||echo 0)"
+echo "DETECT_VIRT=$($TMO systemd-detect-virt 2>/dev/null||echo unknown)"
 echo "===SEC:MODS==="
-awk '{print $1}' /proc/modules 2>/dev/null | head -n 160
+awk '{print $1}' /proc/modules 2>/dev/null|head -n 160
 echo "===SEC:PANELS==="
-for p in /etc/pve /usr/local/virtualizor /usr/local/solusvm /opt/virtfusion /home/nokvm /root/oneclickvirt /etc/oneclickvirt /home/zjmf /usr/local/zjmf /etc/zjmf /srv/webvirtcloud /var/www/webvirtcloud /etc/nova/nova.conf /usr/local/zstack; do
-  [ -e "$p" ] && echo "PANEL=$p"
-done
-for d in /var/lib/lxc /var/lib/incus/containers /var/snap/lxd/common/lxd/containers /var/lib/lxd/containers /var/lib/libvirt/images; do
-  if [ -d "$d" ]; then
-    c=$(ls -1 "$d" 2>/dev/null | grep -v '^lost+found$' | wc -l)
-    echo "ROOTFS=$d:$c"
-  fi
-done
+for p in /etc/pve /usr/local/virtualizor /usr/local/solusvm /opt/virtfusion /home/nokvm /root/oneclickvirt /etc/oneclickvirt /etc/incudal-agent /usr/local/bin/incudal-agent /home/zjmf /usr/local/zjmf /etc/zjmf /srv/webvirtcloud /var/www/webvirtcloud /etc/nova/nova.conf /usr/local/zstack;do [ -e "$p" ]&&echo "PANEL=$p";done
+for d in /var/lib/lxc /var/lib/incus/containers /var/snap/lxd/common/lxd/containers /var/lib/lxd/containers /var/lib/libvirt/images;do [ -d "$d" ]&&echo "ROOTFS=$d:$(ls -1 "$d" 2>/dev/null|grep -v '^lost+found$'|wc -l)";done
 echo "===SEC:NS_GUESTS==="
 rns=$(readlink /proc/1/ns/pid 2>/dev/null)
-if [ -n "$rns" ]; then
+if [ -n "$rns" ];then
 nslist=""
-for p in /proc/[0-9]*; do
+for p in /proc/[0-9]*;do
 pid=${p#/proc/}
-ns=$(readlink "$p/ns/pid" 2>/dev/null) || continue
-[ -n "$ns" ] && [ "$ns" != "$rns" ] || continue
+ns=$(readlink "$p/ns/pid" 2>/dev/null)||continue
+[ -n "$ns" ]&&[ "$ns" != "$rns" ]||continue
 nslist="$nslist
 $ns"
 comm=$(cat "$p/comm" 2>/dev/null)
-case "$comm" in systemd|init|sshd|sshd-*|dropbear) echo "NSINIT=$pid|$ns|$comm";; esac
+case "$comm" in systemd|init|sshd|sshd-*|dropbear)echo "NSINIT=$pid|$ns|$comm";;esac
 done
-nsc=$(printf '%%s\n' "$nslist" | sed '/^$/d' | sort -u | wc -l)
+nsc=$(printf '%%s\n' "$nslist"|sed '/^$/d'|sort -u|wc -l)
 echo "CHILD_NS_COUNT=$nsc"
 fi
-[ -d /var/lib/docker/containers ] && echo "CLIDIR=docker:$(ls -1A /var/lib/docker/containers 2>/dev/null | wc -l)"
-[ -d /var/lib/containers/storage/overlay-containers ] && echo "CLIDIR=podman:$(ls -1A /var/lib/containers/storage/overlay-containers 2>/dev/null | wc -l)"
-[ -d /var/lib/containerd/io.containerd.runtime.v2.task ] && echo "CLIDIR=containerd:$(ls -1A /var/lib/containerd/io.containerd.runtime.v2.task 2>/dev/null | wc -l)"
+[ -d /var/lib/docker/containers ]&&echo "CLIDIR=docker:$(ls -1A /var/lib/docker/containers 2>/dev/null|wc -l)"
+[ -d /var/lib/containers/storage/overlay-containers ]&&echo "CLIDIR=podman:$(ls -1A /var/lib/containers/storage/overlay-containers 2>/dev/null|wc -l)"
+[ -d /var/lib/containerd/io.containerd.runtime.v2.task ]&&echo "CLIDIR=containerd:$(ls -1A /var/lib/containerd/io.containerd.runtime.v2.task 2>/dev/null|wc -l)"
 echo "===SEC:EXE==="
-for p in /proc/[0-9]*; do
-pid=${p#/proc/}
-[ "$pid" = "$SELF_PID" ] && continue
-comm=$(cat "$p/comm" 2>/dev/null) || continue
-[ "$comm" = "tor" ] && echo "TORPROC=$pid"
-exe=$(readlink "$p/exe" 2>/dev/null) || continue
-[ -n "$exe" ] || continue
-case "$comm" in "[kworker"*|"[ksoftirqd"*|"[kswapd"*|"[migration"*|"[rcu_"*|kthreadd*|kdevtmpfs*) echo "KFAKE=$pid|$comm|$exe";; esac
+for p in /proc/[0-9]*;do
+pid=${p#/proc/};[ "$pid" = "$SELF_PID" ]&&continue
+comm=$(cat "$p/comm" 2>/dev/null)||continue
+[ "$comm" = "tor" ]&&echo "TORPROC=$pid"
+exe=$(readlink "$p/exe" 2>/dev/null)||continue
+[ -n "$exe" ]||continue
+case "$comm" in "[kworker"*|"[ksoftirqd"*|"[kswapd"*|"[migration"*|"[rcu_"*|kthreadd*|kdevtmpfs*)echo "KFAKE=$pid|$comm|$exe";;esac
 case "$exe" in
-/tmp/*" (deleted)"|/var/tmp/*" (deleted)"|/dev/shm/*" (deleted)"|/run/*" (deleted)"|/root/*" (deleted)"|/home/*" (deleted)") echo "DELEXE=$pid|$comm|$exe";;
-/dev/shm/*|/run/shm/*|/tmp/.*|/var/tmp/.*) echo "SHMEXE=$pid|$comm|$exe";;
+/tmp/*" (deleted)"|/var/tmp/*" (deleted)"|/dev/shm/*" (deleted)"|/run/*" (deleted)"|/root/*" (deleted)"|/home/*" (deleted)")echo "DELEXE=$pid|$comm|$exe";;
+/dev/shm/*|/run/shm/*|/tmp/.*|/var/tmp/.*)echo "SHMEXE=$pid|$comm|$exe";;
 esac
-done | head -n 40
+done|head -n 40
 echo "===SEC:PROCS==="
-ps_out=$(ps -eo pid,ppid,pcpu,pmem,comm,args --sort=-pcpu 2>/dev/null || ps -eo pid,ppid,pcpu,pmem,comm,args 2>/dev/null)
-if [ -n "$ps_out" ]; then
-printf '%%s\n' "$ps_out" | awk -v sp="$SELF_PID" 'NR>1&&$1!=sp&&$2!=sp&&index($0,"===SEC:")==0&&index($0,"LDPRELOAD=")==0{p=$1;c=$3;m=$4;k=$5;$1=$2=$3=$4=$5="";sub(/^[[:space:]]+/,"");print p,c,m,k,$0}' | head -n 35 | cut -c1-240
+ps_out=$(ps -eo pid,ppid,pcpu,pmem,comm,args --sort=-pcpu 2>/dev/null||ps -eo pid,ppid,pcpu,pmem,comm,args 2>/dev/null)
+if [ -n "$ps_out" ];then
+printf '%%s\n' "$ps_out"|awk -v sp="$SELF_PID" 'NR>1&&$1!=sp&&$2!=sp&&index($0,"===SEC:")==0&&index($0,"LDPRELOAD=")==0{p=$1;c=$3;m=$4;k=$5;$1=$2=$3=$4=$5="";sub(/^[[:space:]]+/,"");print p,c,m,k,$0}'|head -n 35|cut -c1-240
 else
-for p in /proc/[0-9]*; do
-pid=${p#/proc/}
-[ "$pid" = "$SELF_PID" ] && continue
-comm=$(cat "$p/comm" 2>/dev/null) || continue
-args=$(tr '\0\r\n' '   ' 2>/dev/null < "$p/cmdline" | cut -c1-180)
-case "$args" in *"===SEC:"*|*"LDPRELOAD="*) continue;; esac
+for p in /proc/[0-9]*;do
+pid=${p#/proc/};[ "$pid" = "$SELF_PID" ]&&continue
+comm=$(cat "$p/comm" 2>/dev/null)||continue
+args=$(tr '\0\r\n' '   ' 2>/dev/null<"$p/cmdline"|cut -c1-180)
+case "$args" in *"===SEC:"*|*"LDPRELOAD="*)continue;;esac
 echo "$pid 0.0 0.0 $comm $args"
-done | head -n 40
+done|head -n 40
 fi
 echo "---SUSPECT---"
-for p in /proc/[0-9]*; do
-pid=${p#/proc/}
-[ "$pid" = "$SELF_PID" ] && continue
-args=$(tr '\0\r\n' '   ' 2>/dev/null < "$p/cmdline" | cut -c1-260)
-[ -n "$args" ] || continue
-case "$args" in *"===SEC:"*|*"LDPRELOAD="*) continue;; esac
-printf '%%s\n' "$args" | grep -iqE '%s' && echo "$pid $args"
-done | head -n 30
+for p in /proc/[0-9]*;do
+pid=${p#/proc/};[ "$pid" = "$SELF_PID" ]&&continue
+args=$(tr '\0\r\n' '   ' 2>/dev/null<"$p/cmdline"|cut -c1-260)
+[ -n "$args" ]||continue
+case "$args" in *"===SEC:"*|*"LDPRELOAD="*)continue;;esac
+printf '%%s\n' "$args"|grep -iqE '%s'&&echo "$pid $args"
+done|head -n 30
 echo "===SEC:NETDEV==="
-for d in /sys/class/net/*; do [ -e "$d" ] && basename "$d"; done 2>/dev/null | head -n 200
-ip_cmd=$(command -v ip 2>/dev/null || ([ -x /sbin/ip ] && echo /sbin/ip) || true)
-[ -n "$ip_cmd" ] && $TMO "$ip_cmd" -4 -o addr show 2>/dev/null | awk '{sub(/@.*/,"",$2);split($4,a,"/");if(a[1]!="")print "IFADDR="$2"|"a[1]}' | head -n 40
+for d in /sys/class/net/*;do [ -e "$d" ]&&basename "$d";done 2>/dev/null|head -n 200
+ip_cmd=$(command -v ip 2>/dev/null||([ -x /sbin/ip ]&&echo /sbin/ip)||true)
+[ -n "$ip_cmd" ]&&$TMO "$ip_cmd" -4 -o addr show 2>/dev/null|awk '{sub(/@.*/,"",$2);split($4,a,"/");if(a[1]!="")print "IFADDR="$2"|"a[1]}'|head -n 40
 echo "===SEC:NAT==="
-echo "IPFWD=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
-command -v iptables >/dev/null 2>&1 && { $TMO iptables -w 1 -t nat -S PREROUTING 2>/dev/null | head -n 80; $TMO iptables -w 1 -t nat -S POSTROUTING 2>/dev/null | grep -i MASQUERADE | head -n 30; }
-command -v nft >/dev/null 2>&1 && ($TMO nft -nn list ruleset 2>/dev/null || $TMO nft list ruleset 2>/dev/null) | grep -iE 'dnat|masq' | head -n 80
+echo "IPFWD=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null||echo 0)"
+command -v iptables >/dev/null 2>&1&&{ $TMO iptables -w 1 -t nat -S PREROUTING 2>/dev/null|head -n 80;$TMO iptables -w 1 -t nat -S POSTROUTING 2>/dev/null|grep -i MASQUERADE|head -n 30;}
+command -v nft >/dev/null 2>&1&&($TMO nft -nn list ruleset 2>/dev/null||$TMO nft list ruleset 2>/dev/null)|grep -iE 'dnat|masq'|head -n 80
 echo "===SEC:SOCK==="
-cat /proc/net/sockstat 2>/dev/null | head -n 10
-echo "CONNTRACK=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)"
+cat /proc/net/sockstat 2>/dev/null|head -n 10
+echo "CONNTRACK=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null||echo 0)"
 awk 'NR==1{next}
 $4=="0A"{split($2,la,":");lp=toupper(la[2]);listen[lp]=1;if(lp=="1F46"||lp=="0FD2"||lp=="0FD3"||lp=="0FD4"||lp=="0FD5"||lp=="0FF2"||lp=="0FF3"||lp=="0FF4"||lp=="0FF5")pp[lp]=1;if(lp=="2329"||lp=="2346")tp[lp]=1;next}
 $4=="01"||$4=="02"{if($4=="02")syn++;split($2,la,":");split($3,ra,":");lp=toupper(la[2]);rip=toupper(ra[1]);rp=toupper(ra[2]);if(rip=="0100007F"||rip=="00000000"||rip=="00000000000000000000000001000000")next;n++;slp[n]=lp;srip[n]=rip;srp[n]=rp}
-END{print "SYNSENT=" syn+0;for(p in pp)print "PANELPORT=" p;for(p in tp)print "TORPORT=" p;sc=0;smc=0;brc=0;for(i=1;i<=n;i++){if(slp[i] in listen)continue;rp=srp[i];rip=srip[i];if((rp=="0D05"||rp=="115C"||rp=="15B3"||rp=="1E61"||rp=="386C"||rp=="3861")&&sc<15){print "STRATUM=" rip ":" rp;sc++}if(rp=="0019"){smc++;smip[rip]=1}if(rp=="0016"||rp=="0017"||rp=="01BD"||rp=="0D3D"||rp=="170D"){brc++;brip[rip]=1}}smi=0;for(k in smip)smi++;bri=0;for(k in brip)bri++;if(smc>0)print "OUT_SMTP25=" smi "|" smc;if(brc>0)print "OUT_BRUTE=" bri "|" brc}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+END{print "SYNSENT="syn+0;for(p in pp)print "PANELPORT="p;for(p in tp)print "TORPORT="p;sc=0;smc=0;brc=0;for(i=1;i<=n;i++){if(slp[i] in listen)continue;rp=srp[i];rip=srip[i];if((rp=="0D05"||rp=="115C"||rp=="15B3"||rp=="1E61"||rp=="386C"||rp=="3861")&&sc<15){print "STRATUM="rip":"rp;sc++}if(rp=="0019"){smc++;smip[rip]=1}if(rp=="0016"||rp=="0017"||rp=="01BD"||rp=="0D3D"||rp=="170D"){brc++;brip[rip]=1}}smi=0;for(k in smip)smi++;bri=0;for(k in brip)bri++;if(smc>0)print "OUT_SMTP25="smi"|"smc;if(brc>0)print "OUT_BRUTE="bri"|"brc}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
 echo "===SEC:END==="`, preload, preload, suspectRe)
 	return strings.ReplaceAll(script, "\r\n", "\n")
 }
 
 // ParseGuestProbe parses the structured text emitted by BuildGuestProbeScript.
 func ParseGuestProbe(stdout string) (*GuestProbeSnapshot, error) {
+	stdout = fixPVELatin1UTF8(stdout)
 	if strings.TrimSpace(stdout) == "" {
 		return nil, errors.New("empty guest probe output")
 	}

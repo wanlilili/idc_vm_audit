@@ -2059,8 +2059,23 @@ func TestDeepForensicsScriptSafetyAndAwkPipelines(t *testing.T) {
 		t.Fatalf("expected timeout capped at 8, got %d", got)
 	}
 
-	// Execute probe script sh -n too.
+	// Execute probe script sh -n too, and enforce strict 7-bit ASCII across ALL QGA scripts.
+	assertPureASCII := func(label, s string) {
+		for i := 0; i < len(s); i++ {
+			if s[i] >= 0x80 {
+				t.Fatalf("%s contains non-ASCII byte 0x%02x at offset %d (triggers PVE 9.x Perl QMP wide-char timeout)", label, s[i], i)
+			}
+		}
+	}
+	for _, scope := range []string{"all", "procs", "virt", "net", "persist"} {
+		ds := BuildDeepForensicsScript(scope)
+		assertPureASCII("deep("+scope+")", ds)
+		if !strings.Contains(ds, "/opt/incus/bin") {
+			t.Fatalf("deep script (%s) missing /opt/incus/bin in PATH", scope)
+		}
+	}
 	probeScript := BuildGuestProbeScript()
+	assertPureASCII("probe", probeScript)
 	if len(probeScript) >= 7500 || !strings.Contains(probeScript, "exec </dev/null") || !strings.Contains(probeScript, "nft -nn list ruleset") {
 		t.Fatalf("probe script hardening check failed (len=%d)", len(probeScript))
 	}
@@ -2088,14 +2103,14 @@ func TestDeepForensicsScriptSafetyAndAwkPipelines(t *testing.T) {
 			t.Fatalf("exe awk failed: %v\n%s", err, string(exeOut))
 		}
 		exeText := string(exeOut)
-		if !strings.Contains(exeText, "[重点] 200 -> /tmp/.x (deleted)") || !strings.Contains(exeText, "100 -> /usr/sbin/sshd") || strings.Contains(exeText, "999 ->") {
+		if !strings.Contains(exeText, "[KEY] 200 -> /tmp/.x (deleted)") || !strings.Contains(exeText, "100 -> /usr/sbin/sshd") || strings.Contains(exeText, "999 ->") {
 			t.Fatalf("unexpected exe awk output:\n%s", exeText)
 		}
 
 		// Live-test the child PID namespace ls+ps awk join from BuildDeepForensicsScript("virt").
 		virtScript := BuildDeepForensicsScript("virt")
 		awkIdx := strings.Index(virtScript, "{ $TMO ls -l /proc/[0-9]*/ns/pid")
-		awkEnd := strings.Index(virtScript, "\nfi\necho \"\"\necho \"[客机目录清单]\"")
+		awkEnd := strings.Index(virtScript, "\nfi\necho \"\"\necho \"@@HDR:GUEST_DIRS@@\"")
 		if awkIdx < 0 || awkEnd < 0 {
 			t.Fatalf("could not locate namespace awk pipeline")
 		}
@@ -2116,7 +2131,7 @@ func TestDeepForensicsScriptSafetyAndAwkPipelines(t *testing.T) {
 			t.Fatalf("namespace awk (ps -eo) failed: %v\n%s", err, string(nsOut))
 		}
 		nsText := string(nsOut)
-		for _, want := range []string{"共发现 1 个独立子 PID 命名空间", "小鸡/容器 #1 | 命名空间=pid:[4026532500] | 进程数=2", "1200 900 root", "1250 1200 root"} {
+		for _, want := range []string{"@@NS_SUMMARY@@|1|1", "@@NS_BOX@@|1|pid:[4026532500]|2", "1200 900 root", "1250 1200 root"} {
 			if !strings.Contains(nsText, want) {
 				t.Fatalf("namespace awk (ps -eo) missing %q:\n%s", want, nsText)
 			}
@@ -2264,6 +2279,117 @@ func TestDeepForensicsErrorDiagnosisAndGracefulFallback(t *testing.T) {
 	})
 	if stopAPI.StatusCode != 409 {
 		t.Fatalf("expected 409 for stopped VM, got %+v", stopAPI)
+	}
+}
+
+func TestPVE9WideCharGuardMojibakeForkproxyAndIncuDal(t *testing.T) {
+	svc := sampleService("svc-200", "6")
+	svc.VMID = 200
+	svc.Node = sdk.Node{ID: "node-hk", Name: "hknode1"}
+	now := time.Now().UTC()
+
+	// 1. Live VM 200 stdout with ASCII tokens, PVE 9.x Latin-1 double-UTF8 box border, and incusd forkproxy.
+	mojibakeSep := string([]rune{0xE2, 0x94, 0x82}) // "│" mangled as Latin-1 runes by PVE Perl JSON
+	rawOut := "===DEEP:PROCS===\n" +
+		"@@HDR:TOP_PROCS@@\n" +
+		"741 1 root 0.9 5.4 incusd /opt/incus/bin/incusd\n" +
+		"@@HDR:PROC_EXE@@\n" +
+		"[KEY] 200 -> /tmp/.x (deleted)\n" +
+		"===DEEP:VIRT===\n" +
+		"[incus list -f compact]\n" +
+		"NAME " + mojibakeSep + " STATE " + mojibakeSep + " IPV4\n" +
+		"u671-ch8yhsqp " + mojibakeSep + " RUNNING " + mojibakeSep + " 10.10.2.162 (eth0)\n" +
+		"@@HDR:NS_GUESTS@@\n" +
+		"@@NS_SUMMARY@@|5|5\n" +
+		"@@NS_BOX@@|1|pid:[4026532380]|13\n" +
+		"  2498 2489 1000000 init /sbin/init\n" +
+		"@@HDR:GUEST_DIRS@@\n" +
+		"@@DIR@@|/var/lib/incus/containers\n" +
+		"===DEEP:NET===\n" +
+		"@@HDR:NET_NAT@@\n" +
+		"--- incus/lxd forkproxy ---\n" +
+		"1000000 2811 741 /opt/incus/bin/incusd forkproxy -- 741 4 tcp:[::]:63241 2498 3 tcp:10.10.2.173:22 0644\n" +
+		"meta nfproto ipv4 fib daddr type local tcp dport 63241 dnat ip to 10.10.2.173:22\n" +
+		"1000000 2950 741 /opt/incus/bin/incusd forkproxy -- 741 4 udp:[::]:33223 2498 3 udp:10.10.2.173:33223 0644\n" +
+		"===DEEP:END===\n"
+
+	rec := ParseDeepForensics(svc, "all", "staff:admin", rawOut, now)
+	if len(rec.Sections) != 3 {
+		t.Fatalf("expected 3 sections, got %d", len(rec.Sections))
+	}
+	procsContent := rec.Sections[0].Content
+	if !strings.Contains(procsContent, "[高占用进程 TOP 35]") || !strings.Contains(procsContent, "[重点] 200 -> /tmp/.x (deleted)") {
+		t.Fatalf("PROCS token translation failed:\n%s", procsContent)
+	}
+	virtContent := rec.Sections[1].Content
+	for _, want := range []string{"NAME │ STATE │ IPV4", "[子命名空间客机直读（不可伪造）]", "共发现 5 个独立子 PID 命名空间（显示前 5 个）：", "小鸡/容器 #1 | 命名空间=pid:[4026532380] | 进程数=13", "目录 /var/lib/incus/containers:"} {
+		if !strings.Contains(virtContent, want) {
+			t.Fatalf("VIRT translation/mojibake fix missing %q:\n%s", want, virtContent)
+		}
+	}
+	if strings.Contains(virtContent, mojibakeSep) {
+		t.Fatalf("Latin-1 mojibake was not decoded:\n%s", virtContent)
+	}
+	if len(rec.NATDecoded) != 2 {
+		t.Fatalf("expected 2 deduplicated NAT rules (forkproxy+nft merged), got %d: %v", len(rec.NATDecoded), rec.NATDecoded)
+	}
+	if !strings.Contains(rec.NATDecoded[0], "TCP 63241") || !strings.Contains(rec.NATDecoded[0], "[子机SSH远程登录]") {
+		t.Fatalf("unexpected decoded forkproxy rule: %v", rec.NATDecoded)
+	}
+
+	// 2. Context deadline exceeded on /agent/exec -> guest_qga_timeout + IP scrubbed.
+	errExecDeadline := errors.New(`QGA 实时取证失败：proxmox: POST /nodes/hknode1/qemu/200/agent/exec: Post "https://198.51.100.10:8006/api2/json/nodes/hknode1/qemu/200/agent/exec": context deadline exceeded`)
+	dExec := DiagnoseDeepForensicsError(svc, nil, "all", errExecDeadline, now)
+	if dExec.Kind != "guest_qga_timeout" || !dExec.MotherNodeReachable {
+		t.Fatalf("expected guest_qga_timeout with MotherNodeReachable=true, got %+v", dExec)
+	}
+	if strings.Contains(dExec.RawError, "198.51.100.10") || strings.Contains(dExec.ShortNotice, "198.51.100.10") {
+		t.Fatalf("dedicated-line IP leaked in dExec: %+v", dExec)
+	}
+
+	// 3. True TCP dial failure -> node_unreachable + MotherNodeReachable=false + IP scrubbed.
+	errDial := errors.New(`proxmox: POST /nodes/hknode1/qemu/200/agent/exec: dial tcp 198.51.100.10:8006: i/o timeout`)
+	dDial := DiagnoseDeepForensicsError(svc, nil, "all", errDial, now)
+	if dDial.Kind != "node_unreachable" || dDial.MotherNodeReachable {
+		t.Fatalf("expected node_unreachable with MotherNodeReachable=false, got %+v", dDial)
+	}
+	if strings.Contains(dDial.RawError, "198.51.100.10") || strings.Contains(dDial.ShortNotice, "198.51.100.10") {
+		t.Fatalf("dedicated-line IP leaked in dDial: %+v", dDial)
+	}
+
+	// 4. incudal-agent / /etc/incudal-agent triggers RESELL_PANEL_DETECTED + plain IncuDal explanation.
+	incudalProbe := `===SEC:META===
+Linux 5.15.0-208-generic x86_64
+NPROC=1
+LDPRELOAD=EMPTY
+===SEC:VIRT===
+DEV_KVM=1
+===SEC:PANELS===
+PANEL=/etc/incudal-agent
+===SEC:NS_GUESTS===
+CHILD_NS_COUNT=0
+===SEC:PROCS===
+---SUSPECT---
+652 /usr/local/bin/incudal-agent -config /etc/incudal-agent/config.yaml
+===SEC:NETDEV===
+eth0
+===SEC:NAT===
+IPFWD=1
+===SEC:SOCK===
+SYNSENT=0
+===SEC:END===`
+	snap, err := ParseGuestProbe(incudalProbe)
+	if err != nil {
+		t.Fatalf("parse incudal probe: %v", err)
+	}
+	rep := AnalyzeService(svc, "ubuntu", snap, nil, nil, nil, parseSettings(nil), now)
+	if !hasRule(rep.Findings, "RESELL_PANEL_DETECTED") {
+		t.Fatalf("expected RESELL_PANEL_DETECTED for incudal-agent, got %+v", rep.Findings)
+	}
+	_, bullets, _ := ExplainReportPlainly(rep)
+	joined := strings.Join(bullets, "\n")
+	if !strings.Contains(joined, "IncuDal") {
+		t.Fatalf("expected IncuDal plain explanation, got:\n%s", joined)
 	}
 }
 
