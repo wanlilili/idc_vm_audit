@@ -18,6 +18,7 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 
 	var notice *sdk.Notice
 	var audit string
+	var deepDiag *DeepForensicsDiagnosis
 	showExport := req.Action == "export_csv"
 
 	switch req.Action {
@@ -75,11 +76,30 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 			return &sdk.Response{UserError: "未找到对应虚拟机服务"}
 		}
 		scope := NormalizeDeepScope(req.Input["scope"])
+		inspectID = sid
 		rec, derr := RunDeepForensics(svc, loadTemplateOSMap(), cfg, scope, actorLabel)
 		if derr != nil {
-			return &sdk.Response{UserError: derr.Error(), Error: derr.Error()}
+			prevRep, _, _ := LoadReport(sid)
+			deepDiag = DiagnoseDeepForensicsError(svc, prevRep, scope, derr, host.Now())
+			tone := "warning"
+			sev := SevLow
+			if deepDiag.SuspectedEvasion {
+				tone = "danger"
+				sev = SevHigh
+			}
+			notice = &sdk.Notice{Tone: tone, Text: deepDiag.ShortNotice}
+			_ = AppendIncident(IncidentRecord{
+				Kind:      "forensics",
+				Severity:  sev,
+				ServiceID: sid,
+				Hostname:  svc.Hostname,
+				Actor:     actorLabel,
+				Title:     "实时深入取证未成功：" + deepScopeLabelZH(scope),
+				Detail:    deepDiag.ShortNotice,
+			})
+			audit = fmt.Sprintf("vm_audit deep_inspect_failed %s scope=%s kind=%s", sid, scope, deepDiag.Kind)
+			break
 		}
-		inspectID = sid
 		notice = &sdk.Notice{
 			Tone: "success",
 			Text: fmt.Sprintf("实时深入取证完成：%s（%s，共 %d 个模块，解析 %d 条去重 NAT 规则）",
@@ -269,7 +289,7 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 		// Clean redraw after async progress completion.
 	}
 
-	blocks := buildAdminPageBlocks(req, cfg, activeTab, inspectID, showExport)
+	blocks := buildAdminPageBlocks(req, cfg, activeTab, inspectID, showExport, deepDiag)
 	return &sdk.Response{
 		Blocks: blocks,
 		Notice: notice,
@@ -277,7 +297,7 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 	}
 }
 
-func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID string, showExport bool) []sdk.Block {
+func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID string, showExport bool, deepDiag *DeepForensicsDiagnosis) []sdk.Block {
 	services, _ := listAllLiveServices()
 	allSummaries, _ := LoadAllSummaries()
 	summaries := FilterSummariesInScope(allSummaries, services, cfg)
@@ -424,7 +444,7 @@ func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID s
 
 	// 4. Optional inline forensic detail panel
 	if inspectID != "" {
-		blocks = append(blocks, buildInspectDetailBlocks(inspectID, activeTab)...)
+		blocks = append(blocks, buildInspectDetailBlocks(inspectID, activeTab, deepDiag)...)
 	}
 
 	// 5. Four client-side tabs (Lazy: false for zero-latency switching)
@@ -472,21 +492,26 @@ func buildAdminPageBlocks(req *sdk.Request, cfg Settings, activeTab, inspectID s
 	return blocks
 }
 
-func buildInspectDetailBlocks(serviceID, activeTab string) []sdk.Block {
+func buildInspectDetailBlocks(serviceID, activeTab string, deepDiag *DeepForensicsDiagnosis) []sdk.Block {
 	rep, ok, err := LoadReport(serviceID)
 	if err != nil || !ok {
-		return []sdk.Block{{
+		var empty []sdk.Block
+		if deepDiag != nil {
+			empty = append(empty, buildDeepDiagnosisBlock(deepDiag))
+		}
+		empty = append(empty, sdk.Block{
 			Type:  "callout",
 			Tone:  "info",
 			Title: "暂无取证报告",
 			Text:  "该实例尚未生成审计报告，可点击「立即深度审计」抓取最新 QGA 与 RRD 证据。",
-		}, {
+		}, sdk.Block{
 			Type: "actions",
 			Buttons: []sdk.Button{
 				{Label: "立即深度审计", Action: "scan_one", Values: map[string]string{"service_id": serviceID, "tab": activeTab}, Style: "primary"},
 				{Label: "收起详情", Action: "close_inspect", Values: map[string]string{"tab": activeTab}, Style: "ghost", Nav: true},
 			},
-		}}
+		})
+		return empty
 	}
 
 	out := []sdk.Block{
@@ -579,6 +604,10 @@ func buildInspectDetailBlocks(serviceID, activeTab string) []sdk.Block {
 			Columns: []string{"PID", "CPU%", "MEM%", "进程名", "启动命令行"},
 			Rows:    procRows,
 		})
+	}
+
+	if deepDiag != nil {
+		out = append(out, buildDeepDiagnosisBlock(deepDiag))
 	}
 
 	// On-demand read-only live deep forensics action bar
@@ -1221,6 +1250,25 @@ func buildNodePosture(services []sdk.Service, sumByID map[string]AuditSummary, c
 		Rows:    rows,
 	}
 	return opts, blk
+}
+
+func buildDeepDiagnosisBlock(diag *DeepForensicsDiagnosis) sdk.Block {
+	tone := "warning"
+	if diag.SuspectedEvasion {
+		tone = "danger"
+	} else if diag.Kind == "guest_stopped" || diag.Kind == "guest_windows" {
+		tone = "info"
+	}
+	text := diag.Detail
+	if diag.RawError != "" {
+		text += "\n\n原始返回：" + diag.RawError
+	}
+	return sdk.Block{
+		Type:  "callout",
+		Tone:  tone,
+		Title: diag.Title,
+		Text:  text,
+	}
 }
 
 func buildDeepForensicsBlocks(deep *DeepForensicsRecord, serviceID, activeTab string) []sdk.Block {

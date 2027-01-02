@@ -1998,6 +1998,275 @@ root pts/0 198.51.100.5
 	}
 }
 
+func TestDeepForensicsScriptSafetyAndAwkPipelines(t *testing.T) {
+	shPath := findWorkingSh()
+	for _, scope := range []string{"all", "procs", "virt", "net", "persist"} {
+		script := BuildDeepForensicsScript(scope)
+		if strings.Contains(script, "\r") {
+			t.Fatalf("deep script (%s) contains CR", scope)
+		}
+		if len(script) == 0 || len(script) >= 7500 {
+			t.Fatalf("deep script (%s) length out of bounds: %d", scope, len(script))
+		}
+		if !strings.Contains(script, "exec </dev/null") {
+			t.Fatalf("deep script (%s) missing exec </dev/null", scope)
+		}
+		if strings.Contains(script, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin") {
+			t.Fatalf("deep script (%s) must not include /snap/bin in default PATH", scope)
+		}
+		if strings.Contains(script, "for p in /proc/[0-9]*") || strings.Contains(script, "/root/etc/") {
+			t.Fatalf("deep script (%s) still contains slow O(N^2) /proc loop or /proc/*/root read", scope)
+		}
+		if scope == "all" || scope == "virt" {
+			for _, gate := range []string{
+				"[ -S /var/lib/incus/unix.socket ]",
+				"[ -S /var/snap/lxd/common/lxd/unix.socket ]",
+				"[ -S /run/docker.sock ]",
+				"[ -S /run/libvirt/libvirt-sock-ro ]",
+			} {
+				if !strings.Contains(script, gate) {
+					t.Fatalf("virt script missing socket gate %q", gate)
+				}
+			}
+		}
+		if scope == "all" || scope == "net" {
+			if !strings.Contains(script, "nft -nn list ruleset") {
+				t.Fatalf("net script missing nft -nn")
+			}
+		}
+		if scope == "all" || scope == "persist" {
+			if strings.Contains(script, "last -n 15 -a") {
+				t.Fatalf("persist script still uses reverse-DNS last -a")
+			}
+			if !strings.Contains(script, "last -n 15 -i") || !strings.Contains(script, "w -i") {
+				t.Fatalf("persist script missing -i no-DNS flags")
+			}
+		}
+		if shPath != "" {
+			cmd := exec.Command(shPath, "-n")
+			cmd.Stdin = strings.NewReader(script)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("deep script (%s) failed sh -n: %v\n%s", scope, err, string(out))
+			}
+		}
+	}
+
+	// Verify timeout budget stays tight (6..8s) so idc-Billing AgentExec never stalls UI for 20s+.
+	if got := deepForensicsTimeoutSec(Settings{QGATimeoutSec: 5}); got != 6 {
+		t.Fatalf("expected timeout 6 for default 5, got %d", got)
+	}
+	if got := deepForensicsTimeoutSec(Settings{QGATimeoutSec: 15}); got != 8 {
+		t.Fatalf("expected timeout capped at 8, got %d", got)
+	}
+
+	// Execute probe script sh -n too.
+	probeScript := BuildGuestProbeScript()
+	if len(probeScript) >= 7500 || !strings.Contains(probeScript, "exec </dev/null") || !strings.Contains(probeScript, "nft -nn list ruleset") {
+		t.Fatalf("probe script hardening check failed (len=%d)", len(probeScript))
+	}
+	if shPath != "" {
+		cmd := exec.Command(shPath, "-n")
+		cmd.Stdin = strings.NewReader(probeScript)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("probe script failed sh -n: %v\n%s", err, string(out))
+		}
+
+		// Live-test the /proc/*/exe awk pipeline from BuildDeepForensicsScript("procs").
+		exeScript := BuildDeepForensicsScript("procs")
+		exeStart := strings.Index(exeScript, "$TMO ls -l /proc/[0-9]*/exe")
+		if exeStart < 0 {
+			t.Fatalf("could not locate /proc/*/exe awk pipeline")
+		}
+		exeAwk := strings.TrimSpace(strings.TrimSuffix(exeScript[exeStart:], "echo \"===DEEP:END===\"\n"))
+		exeAwk = strings.Replace(exeAwk, "$TMO ls -l /proc/[0-9]*/exe 2>/dev/null", `printf '%s\n' \
+'lrwxrwxrwx 1 root root 0 Jan 2 04:00 /proc/100/exe -> /usr/sbin/sshd' \
+'lrwxrwxrwx 1 root root 0 Jan 2 04:00 /proc/200/exe -> /tmp/.x (deleted)' \
+'lrwxrwxrwx 1 root root 0 Jan 2 04:00 /proc/999/exe -> /bin/sh'`, 1)
+		exeCmd := exec.Command(shPath, "-c", "SELF_PID=999\n"+exeAwk)
+		exeOut, err := exeCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("exe awk failed: %v\n%s", err, string(exeOut))
+		}
+		exeText := string(exeOut)
+		if !strings.Contains(exeText, "[重点] 200 -> /tmp/.x (deleted)") || !strings.Contains(exeText, "100 -> /usr/sbin/sshd") || strings.Contains(exeText, "999 ->") {
+			t.Fatalf("unexpected exe awk output:\n%s", exeText)
+		}
+
+		// Live-test the child PID namespace ls+ps awk join from BuildDeepForensicsScript("virt").
+		virtScript := BuildDeepForensicsScript("virt")
+		awkIdx := strings.Index(virtScript, "{ $TMO ls -l /proc/[0-9]*/ns/pid")
+		awkEnd := strings.Index(virtScript, "\nfi\necho \"\"\necho \"[客机目录清单]\"")
+		if awkIdx < 0 || awkEnd < 0 {
+			t.Fatalf("could not locate namespace awk pipeline")
+		}
+		nsPipe := virtScript[awkIdx:awkEnd]
+		nsPipe = strings.Replace(nsPipe, "$TMO ls -l /proc/[0-9]*/ns/pid 2>/dev/null", `printf '%s\n' \
+'lrwxrwxrwx 1 root root 0 Jan 2 04:00 /proc/1/ns/pid -> pid:[4026531836]' \
+'lrwxrwxrwx 1 root root 0 Jan 2 04:00 /proc/900/ns/pid -> pid:[4026531836]' \
+'lrwxrwxrwx 1 root root 0 Jan 2 04:00 /proc/1200/ns/pid -> pid:[4026532500]' \
+'lrwxrwxrwx 1 root root 0 Jan 2 04:00 /proc/1250/ns/pid -> pid:[4026532500]'`, 1)
+		nsPipe = strings.Replace(nsPipe, "($TMO ps -eo pid,ppid,user,pcpu,pmem,etime,comm,args 2>/dev/null || $TMO ps -ef 2>/dev/null)", `printf '%s\n' \
+'PID PPID USER %CPU %MEM ELAPSED COMMAND COMMAND' \
+'1 0 root 0.1 0.2 10:00 systemd /sbin/init' \
+'1200 900 root 0.0 0.5 08:00 systemd /sbin/init' \
+'1250 1200 root 0.0 0.3 08:00 sshd sshd: /usr/sbin/sshd -D'`, 1)
+		nsCmd := exec.Command(shPath, "-c", "rns='pid:[4026531836]'\nSELF_PID=999\n"+nsPipe)
+		nsOut, err := nsCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("namespace awk (ps -eo) failed: %v\n%s", err, string(nsOut))
+		}
+		nsText := string(nsOut)
+		for _, want := range []string{"共发现 1 个独立子 PID 命名空间", "小鸡/容器 #1 | 命名空间=pid:[4026532500] | 进程数=2", "1200 900 root", "1250 1200 root"} {
+			if !strings.Contains(nsText, want) {
+				t.Fatalf("namespace awk (ps -eo) missing %q:\n%s", want, nsText)
+			}
+		}
+		if strings.Contains(nsText, "1 0 root") {
+			t.Fatalf("namespace awk leaked host PID 1:\n%s", nsText)
+		}
+
+		// Also verify BusyBox/POSIX ps -ef format (with numeric UID!).
+		nsPipeEF := strings.Replace(virtScript[awkIdx:awkEnd], "$TMO ls -l /proc/[0-9]*/ns/pid 2>/dev/null", `printf '%s\n' \
+'lrwxrwxrwx 1 root root 0 Jan 2 04:00 /proc/1200/ns/pid -> pid:[4026532500]'`, 1)
+		nsPipeEF = strings.Replace(nsPipeEF, "($TMO ps -eo pid,ppid,user,pcpu,pmem,etime,comm,args 2>/dev/null || $TMO ps -ef 2>/dev/null)", `printf '%s\n' \
+'UID PID PPID C STIME TTY TIME CMD' \
+'1000 1200 900 0 04:00 ? 00:00:01 /sbin/init'`, 1)
+		nsEFCmd := exec.Command(shPath, "-c", "rns='pid:[4026531836]'\nSELF_PID=999\n"+nsPipeEF)
+		nsEFOut, err := nsEFCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("namespace awk (ps -ef) failed: %v\n%s", err, string(nsEFOut))
+		}
+		if !strings.Contains(string(nsEFOut), "1000 1200 900") {
+			t.Fatalf("namespace awk (ps -ef) missed numeric UID entry:\n%s", string(nsEFOut))
+		}
+	}
+}
+
+func TestDeepForensicsErrorDiagnosisAndGracefulFallback(t *testing.T) {
+	fh := withFakeHost(t)
+	svc := sampleService("svc-200", "6")
+	svc.VMID = 200
+	svc.Node = sdk.Node{ID: "node-hk", Name: "hknode1"}
+	fh.services[svc.ID] = svc
+	cfgMap := map[string]string{"alert_channel": "off"}
+
+	now := time.Now().UTC()
+	highRiskPrev := &AuditReport{
+		AuditSummary: AuditSummary{
+			ServiceID: svc.ID,
+			Hostname:  svc.Hostname,
+			VMID:      200,
+			NodeName:  "hknode1",
+			RiskScore: 100,
+			Severity:  SevCritical,
+			QGAStatus: "ok",
+		},
+	}
+
+	// 1. Exact user error: guest agent not running WITH prior high-risk QGA: ok -> suspected evasion + mother node reachable.
+	errNotRunning := errors.New("proxmox: guest agent not available: proxmox: 500 QEMU guest agent is not running")
+	d1 := DiagnoseDeepForensicsError(svc, highRiskPrev, "all", errNotRunning, now)
+	if d1.Kind != "guest_qga_not_running" || !d1.MotherNodeReachable || !d1.SuspectedEvasion {
+		t.Fatalf("unexpected d1: %+v", d1)
+	}
+	// Without prior report -> SuspectedEvasion must stay false.
+	d1b := DiagnoseDeepForensicsError(svc, nil, "all", errNotRunning, now)
+	if d1b.Kind != "guest_qga_not_running" || !d1b.MotherNodeReachable || d1b.SuspectedEvasion {
+		t.Fatalf("unexpected d1b: %+v", d1b)
+	}
+
+	// 2. Exact user error: guest-exec timeout -> MotherNodeReachable == true.
+	errTimeout := errors.New("proxmox: 500 VM 200 qga command 'guest-exec' failed - got timeout")
+	d2 := DiagnoseDeepForensicsError(svc, highRiskPrev, "virt", errTimeout, now)
+	if d2.Kind != "guest_qga_timeout" || !d2.MotherNodeReachable {
+		t.Fatalf("unexpected d2: %+v", d2)
+	}
+
+	// 3. Real node link / breaker error -> MotherNodeReachable == false.
+	d3 := DiagnoseDeepForensicsError(svc, highRiskPrev, "all", errors.New("proxmox node circuit breaker open: node hknode1"), now)
+	if d3.Kind != "node_unreachable" || d3.MotherNodeReachable {
+		t.Fatalf("unexpected d3: %+v", d3)
+	}
+
+	// 4. First seed a valid patrol report, then simulate guest-exec timeout on deep_inspect across admin_page, admin_service_panel, and POST forensics API.
+	fh.guestOut[svc.ID] = GuestExecReply{Exited: true, Stdout: cleanLinuxProbeOutput()}
+	rep, _, err := ScanSingleService(svc, nil, parseSettings(cfgMap), "manual")
+	if err != nil {
+		t.Fatalf("seed scan failed: %v", err)
+	}
+	rep.RiskScore = 100
+	rep.Severity = SevCritical
+	rep.QGAStatus = "ok"
+	if err := SaveReport(rep); err != nil {
+		t.Fatalf("save high-risk report failed: %v", err)
+	}
+
+	fh.guestErr[svc.ID] = errNotRunning
+	pgResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Config: cfgMap, Action: "deep_inspect",
+		Input: map[string]string{"service_id": svc.ID, "scope": "virt", "tab": "risks"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if pgResp.Error != "" || pgResp.UserError != "" || pgResp.Notice == nil || pgResp.Notice.Tone != "danger" {
+		t.Fatalf("expected non-destructive danger notice on admin_page, got %+v", pgResp)
+	}
+	foundDiagCallout, foundInspect := false, false
+	for _, b := range pgResp.Blocks {
+		if b.Type == "callout" && strings.Contains(b.Title, "疑似规避审计") && strings.Contains(b.Text, "母鸡反向 Agent") {
+			foundDiagCallout = true
+		}
+		if b.Type == "callout" && strings.Contains(b.Title, "取证详情：6") {
+			foundInspect = true
+		}
+	}
+	if !foundDiagCallout || !foundInspect {
+		t.Fatalf("expected inspect panel + diagnosis callout preserved, diag=%v inspect=%v", foundDiagCallout, foundInspect)
+	}
+
+	// Service panel fallback
+	fh.guestErr[svc.ID] = errTimeout
+	spResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminServicePanel, Config: cfgMap, Service: svc, Action: "deep_inspect",
+		Input: map[string]string{"scope": "all"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if spResp.Error != "" || spResp.UserError != "" || spResp.Notice == nil || spResp.Notice.Tone != "warning" {
+		t.Fatalf("expected graceful warning notice on service panel, got %+v", spResp)
+	}
+	foundTimeoutCallout := false
+	for _, b := range spResp.Blocks {
+		if b.Type == "callout" && strings.Contains(b.Title, "响应超时") && strings.Contains(b.Text, "qm guest cmd 200 ping") {
+			foundTimeoutCallout = true
+		}
+	}
+	if !foundTimeoutCallout {
+		t.Fatalf("expected timeout diagnosis callout on service panel")
+	}
+
+	// API endpoint returns 502 with structured diagnosis JSON
+	apiResp := handle(&sdk.Request{
+		Kind: sdk.KindAPI, Endpoint: "forensics", Config: cfgMap,
+		Input: map[string]string{"service_id": svc.ID, "scope": "all"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if apiResp.StatusCode != 502 || apiResp.Data["diagnosis"] == nil || apiResp.Data["raw_error"] == nil {
+		t.Fatalf("unexpected forensics API error payload: %+v", apiResp)
+	}
+
+	// Stopped VM on API returns 409
+	stopped := sampleService("svc-stop-api", "vm-stop")
+	stopped.PowerState = "stopped"
+	fh.services[stopped.ID] = stopped
+	stopAPI := handle(&sdk.Request{
+		Kind: sdk.KindAPI, Endpoint: "forensics", Config: cfgMap,
+		Input: map[string]string{"service_id": stopped.ID, "scope": "all"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if stopAPI.StatusCode != 409 {
+		t.Fatalf("expected 409 for stopped VM, got %+v", stopAPI)
+	}
+}
+
 func inspectWasmSections(wasm []byte) (importMods []string, exports map[string]bool, err error) {
 	exports = map[string]bool{}
 	pos := 8

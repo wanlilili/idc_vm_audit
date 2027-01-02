@@ -273,6 +273,21 @@ type DeepForensicsRecord struct {
 	Sections   []DeepForensicsSection `json:"sections"`
 }
 
+// DeepForensicsDiagnosis classifies live QGA deep-forensics errors into
+// clear operator-facing Chinese root causes (explicitly separating mother-node
+// reverse-agent connectivity from guest-internal qemu-ga issues).
+type DeepForensicsDiagnosis struct {
+	Kind                string `json:"kind"` // guest_qga_not_running | guest_qga_timeout | guest_qga_exec_disabled | pve_permission | guest_stopped | guest_windows | node_unreachable
+	MotherNodeReachable bool   `json:"mother_node_reachable"`
+	SuspectedEvasion    bool   `json:"suspected_evasion"`
+	Scope               string `json:"scope"`
+	ShortNotice         string `json:"short_notice"`
+	Title               string `json:"title"`
+	Detail              string `json:"detail"`
+	RawError            string `json:"raw_error"`
+	OccurredAt          string `json:"occurred_at"`
+}
+
 // WhitelistEntry exempts a service from selected or all risk categories.
 type WhitelistEntry struct {
 	ServiceID string `json:"service_id"`

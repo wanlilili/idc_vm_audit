@@ -210,7 +210,7 @@ func FormatTestStaffAlert(actorLabel string, cfg Settings) (string, string) {
 		fmt.Sprintf("👤 操作人：%s", firstNonEmpty(actorLabel, "admin")),
 		fmt.Sprintf("📡 推送通道：%s", cfg.AlertChannel),
 		fmt.Sprintf("🎯 告警阈值：%s｜冷却：%d 小时", severityLabelZH(cfg.AlertMinLevel), cfg.AlertCooldownHours),
-		"💡 当前告警通道工作正常（v1.2.0 多行排版已启用）。",
+		"💡 当前告警通道工作正常（v1.2.1 多行排版已启用）。",
 	}
 	return title, strings.Join(lines, tgLineBreak)
 }

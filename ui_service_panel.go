@@ -16,6 +16,7 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 
 	var notice *sdk.Notice
 	var audit string
+	var deepDiag *DeepForensicsDiagnosis
 
 	switch req.Action {
 	case "scan_one":
@@ -34,7 +35,26 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 		scope := NormalizeDeepScope(req.Input["scope"])
 		rec, err := RunDeepForensics(svc, loadTemplateOSMap(), cfg, scope, actorLabel)
 		if err != nil {
-			return &sdk.Response{UserError: err.Error(), Error: err.Error()}
+			prevRep, _, _ := LoadReport(svc.ID)
+			deepDiag = DiagnoseDeepForensicsError(svc, prevRep, scope, err, host.Now())
+			tone := "warning"
+			sev := SevLow
+			if deepDiag.SuspectedEvasion {
+				tone = "danger"
+				sev = SevHigh
+			}
+			notice = &sdk.Notice{Tone: tone, Text: deepDiag.ShortNotice}
+			_ = AppendIncident(IncidentRecord{
+				Kind:      "forensics",
+				Severity:  sev,
+				ServiceID: svc.ID,
+				Hostname:  svc.Hostname,
+				Actor:     actorLabel,
+				Title:     "实时深入取证未成功：" + deepScopeLabelZH(scope),
+				Detail:    deepDiag.ShortNotice,
+			})
+			audit = fmt.Sprintf("vm_audit service_panel deep_inspect_failed %s scope=%s kind=%s", svc.ID, scope, deepDiag.Kind)
+			break
 		}
 		notice = &sdk.Notice{
 			Tone: "success",
@@ -211,6 +231,10 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 				},
 			})
 		}
+	}
+
+	if deepDiag != nil {
+		blocks = append(blocks, buildDeepDiagnosisBlock(deepDiag))
 	}
 
 	if deep, dok, _ := LoadDeepForensics(svc.ID); dok && deep != nil {

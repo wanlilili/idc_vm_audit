@@ -18,72 +18,122 @@ func NormalizeDeepScope(raw string) string {
 	}
 }
 
-// BuildDeepForensicsScript returns a pure read-only POSIX /bin/sh script (<7 KiB)
-// with zero arbitrary user input interpolation. Never reads /etc/shadow, /proc/*/environ, or ~/.ssh.
+// BuildDeepForensicsScript returns a pure read-only, sub-second POSIX /bin/sh
+// script (<7.5 KiB) with zero arbitrary user input interpolation, zero O(N^2)
+// /proc loops, zero cross-mount /proc/*/root reads, socket-gated container CLIs
+// (never triggering Ubuntu Snap LXD cold activation), and zero reverse-DNS waits.
 func BuildDeepForensicsScript(scope string) string {
 	sc := NormalizeDeepScope(scope)
 	var b strings.Builder
-	b.WriteString("LC_ALL=C\nSELF_PID=$$\n")
+	b.WriteString(`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+HOME=/root
+export LC_ALL PATH HOME
+exec </dev/null
+SELF_PID=$$
+TMO=""
+if command -v timeout >/dev/null 2>&1; then
+  if timeout 1 true >/dev/null 2>&1; then TMO="timeout 2"
+  elif timeout -t 1 true >/dev/null 2>&1; then TMO="timeout -t 2"
+  fi
+fi
+`)
 
 	if sc == "all" || sc == "procs" {
 		b.WriteString(`echo "===DEEP:PROCS==="
 echo "[高占用进程 TOP 35]"
-ps -eo pid,ppid,user,pcpu,pmem,etime,comm,args --sort=-pcpu 2>/dev/null | awk -v sp="$SELF_PID" 'NR==1||($1!=sp&&$2!=sp&&index($0,"===DEEP:")==0)' | head -n 36 | cut -c1-220
+($TMO ps -eo pid,ppid,user,pcpu,pmem,etime,comm,args --sort=-pcpu 2>/dev/null || $TMO ps -eo pid,ppid,user,comm,args 2>/dev/null) | awk -v sp="$SELF_PID" 'NR==1||($1!=sp&&$2!=sp&&index($0,"===DEEP:")==0)' | head -n 36 | cut -c1-220
 echo ""
 echo "[进程树]"
-(ps -eo pid,ppid,user,comm,args --forest 2>/dev/null || ps -ef 2>/dev/null) | awk -v sp="$SELF_PID" 'NR==1||($1!=sp&&$2!=sp&&index($0,"===DEEP:")==0)' | head -n 65 | cut -c1-200
+($TMO ps -eo pid,ppid,user,comm,args --forest 2>/dev/null || $TMO ps -ef 2>/dev/null) | awk -v sp="$SELF_PID" 'NR==1||($1!=sp&&$2!=sp&&index($0,"===DEEP:")==0)' | head -n 65 | cut -c1-200
 echo ""
 echo "[真实可执行文件路径 /proc/*/exe]"
-for p in /proc/[0-9]*; do
-pid=${p#/proc/}; [ "$pid" = "$SELF_PID" ] && continue
-exe=$(readlink "$p/exe" 2>/dev/null) || continue
-[ -n "$exe" ] || continue
-comm=$(cat "$p/comm" 2>/dev/null)
-echo "$pid $comm -> $exe"
-done | head -n 35
+$TMO ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v sp="$SELF_PID" '
+{
+  idx=index($0," -> "); if(idx==0) next
+  left=substr($0,1,idx-1); tgt=substr($0,idx+4)
+  m=split(left,b,"/"); pid=b[m-1]
+  if(pid==""||pid==sp||tgt=="") next
+  if(tgt~/\(deleted\)|^\/(tmp|var\/tmp|dev\/shm|run|root|home|opt)\//){if(pc<25)pri[++pc]=pid " -> " tgt}
+  else if(nc<15){norm[++nc]=pid " -> " tgt}
+}
+END{for(i=1;i<=pc;i++)print "[重点] " pri[i];for(i=1;i<=nc;i++)print norm[i]}'
 `)
 	}
 
 	if sc == "all" || sc == "virt" {
 		b.WriteString(`echo "===DEEP:VIRT==="
-for cmd in "incus list -f compact" "lxc list -f compact" "lxc-ls -f" "virsh list --all" "qm list" "pct list" "docker ps -a" "podman ps -a"; do
-bin=${cmd%% *}
-if command -v "$bin" >/dev/null 2>&1; then
-echo "[$cmd]"
-sh -c "$cmd" 2>/dev/null | head -n 35
-echo ""
+if ( [ -S /var/lib/incus/unix.socket ] || [ -S /run/incus/unix.socket ] ) && command -v incus >/dev/null 2>&1; then
+  echo "[incus list -f compact]"
+  $TMO incus list -f compact 2>/dev/null | head -n 35
+  echo ""
 fi
-done
+lxd_bin=$(command -v lxc 2>/dev/null || ( [ -x /snap/bin/lxc ] && echo /snap/bin/lxc ) || true)
+if [ -n "$lxd_bin" ] && ( [ -S /var/snap/lxd/common/lxd/unix.socket ] || [ -S /var/lib/lxd/unix.socket ] ) && ( [ -d /var/snap/lxd/common/lxd/containers ] || [ -d /var/lib/lxd/containers ] ); then
+  echo "[lxc list -f compact]"
+  $TMO "$lxd_bin" list -f compact 2>/dev/null | head -n 35
+  echo ""
+fi
+if [ -d /var/lib/lxc ] && command -v lxc-ls >/dev/null 2>&1; then
+  echo "[lxc-ls -f]"
+  $TMO lxc-ls -f 2>/dev/null | head -n 35
+  echo ""
+fi
+if ( [ -S /run/libvirt/libvirt-sock-ro ] || [ -S /var/run/libvirt/libvirt-sock-ro ] || [ -S /run/libvirt/libvirt-sock ] ) && command -v virsh >/dev/null 2>&1; then
+  echo "[virsh -r list --all]"
+  $TMO virsh -r list --all 2>/dev/null | head -n 35
+  echo ""
+fi
+if [ -d /etc/pve ]; then
+  command -v qm >/dev/null 2>&1 && { echo "[qm list]"; $TMO qm list 2>/dev/null | head -n 35; }
+  command -v pct >/dev/null 2>&1 && { echo "[pct list]"; $TMO pct list 2>/dev/null | head -n 35; }
+fi
+if ( [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ] ) && command -v docker >/dev/null 2>&1; then
+  echo "[docker ps -a]"
+  $TMO docker ps -a 2>/dev/null | head -n 35
+  echo ""
+fi
+if [ -d /var/lib/containers/storage/overlay-containers ] && command -v podman >/dev/null 2>&1; then
+  echo "[podman ps -a]"
+  $TMO podman ps -a 2>/dev/null | head -n 35
+  echo ""
+fi
 echo "[子命名空间客机直读（不可伪造）]"
-rns=$(readlink /proc/1/ns/pid 2>/dev/null)
+rns=$(readlink /proc/1/ns/pid 2>/dev/null || ls -l /proc/1/ns/pid 2>/dev/null | sed 's/.* -> //')
 if [ -n "$rns" ]; then
-seen=""
-for p in /proc/[0-9]*; do
-pid=${p#/proc/}; [ "$pid" = "$SELF_PID" ] && continue
-ns=$(readlink "$p/ns/pid" 2>/dev/null) || continue
-[ -n "$ns" ] && [ "$ns" != "$rns" ] || continue
-case " $seen " in *" $ns "*) continue;; esac
-seen="$seen $ns"
-hn=$(cat "$p/root/etc/hostname" 2>/dev/null | tr -d '\r\n')
-osn=$(grep '^PRETTY_NAME=' "$p/root/etc/os-release" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '"')
-echo "容器命名空间 $ns | 主机名=${hn:-未知} | 系统=${osn:-未知}"
-for q in /proc/[0-9]*; do
-qp=${q#/proc/}; [ "$qp" = "$SELF_PID" ] && continue
-qns=$(readlink "$q/ns/pid" 2>/dev/null) || continue
-[ "$qns" = "$ns" ] || continue
-qc=$(cat "$q/comm" 2>/dev/null)
-qa=$(tr '\0\r\n' '   ' 2>/dev/null < "$q/cmdline" | cut -c1-120)
-echo "  PID=$qp $qc $qa"
-done | head -n 8
-done | head -n 60
+  { $TMO ls -l /proc/[0-9]*/ns/pid 2>/dev/null; echo "---PS---"; ($TMO ps -eo pid,ppid,user,pcpu,pmem,etime,comm,args 2>/dev/null || $TMO ps -ef 2>/dev/null); } | awk -v rns="$rns" -v sp="$SELF_PID" '
+  $0=="---PS---"{inps=1;next}
+  !inps{
+    idx=index($0," -> "); if(idx==0) next
+    left=substr($0,1,idx-1); ns=substr($0,idx+4)
+    if(ns==""||ns==rns) next
+    m=split(left,b,"/"); pid=b[m-2]
+    if(pid~/^[0-9]+$/&&pid!=sp){p2n[pid]=ns;if(!(ns in seen)){seen[ns]=1;ord[++nsc]=ns};cnt[ns]++}
+    next
+  }
+  inps==1{inps=2;if($1=="UID"&&$2=="PID")pc=2;else pc=1;next}
+  {
+    pid=$pc
+    if(pid in p2n){ns=p2n[pid];if(scnt[ns]<10){scnt[ns]++;sl[ns,scnt[ns]]=substr($0,1,150)}}
+  }
+  END{
+    if(nsc==0){print "（未发现独立子 PID 命名空间）";exit}
+    lim=(nsc>20?20:nsc)
+    print "共发现 " nsc " 个独立子 PID 命名空间（显示前 " lim " 个）："
+    for(i=1;i<=lim;i++){
+      ns=ord[i]
+      print "小鸡/容器 #" i " | 命名空间=" ns " | 进程数=" cnt[ns]
+      for(j=1;j<=scnt[ns];j++) print "  " sl[ns,j]
+    }
+  }'
 fi
 echo ""
 echo "[客机目录清单]"
 for d in /var/lib/incus/containers /var/lib/lxc /var/snap/lxd/common/lxd/containers /var/lib/lxd/containers /var/lib/libvirt/images; do
-if [ -d "$d" ]; then
-echo "目录 $d:"
-ls -lh "$d" 2>/dev/null | head -n 25
-fi
+  if [ -d "$d" ]; then
+    echo "目录 $d:"
+    $TMO ls -lh "$d" 2>/dev/null | head -n 25
+  fi
 done
 `)
 	}
@@ -91,17 +141,17 @@ done
 	if sc == "all" || sc == "net" {
 		b.WriteString(`echo "===DEEP:NET==="
 echo "[网卡与IP]"
-(command -v ip >/dev/null 2>&1 && (ip -br addr 2>/dev/null || ip addr 2>/dev/null)) || ifconfig 2>/dev/null | head -n 45
+(command -v ip >/dev/null 2>&1 && ($TMO ip -br addr 2>/dev/null || $TMO ip addr 2>/dev/null)) || $TMO ifconfig 2>/dev/null | head -n 45
 echo ""
 echo "[监听端口与归属进程]"
-(ss -tulnp 2>/dev/null || netstat -tulnp 2>/dev/null) | head -n 55 | cut -c1-200
+($TMO ss -tulnp 2>/dev/null || $TMO netstat -tulnp 2>/dev/null) | head -n 55 | cut -c1-200
 echo ""
 echo "[活跃外连连接抽样]"
-(ss -tn state established state syn-sent 2>/dev/null || netstat -tn 2>/dev/null) | head -n 35
+($TMO ss -tn state established state syn-sent 2>/dev/null || $TMO netstat -tn 2>/dev/null) | head -n 35
 echo ""
 echo "[完整 NAT 转发规则]"
-command -v iptables >/dev/null 2>&1 && { echo "--- iptables -t nat -S ---"; iptables -t nat -S 2>/dev/null | head -n 70; }
-command -v nft >/dev/null 2>&1 && { echo "--- nft list ruleset (dnat/masq) ---"; nft list ruleset 2>/dev/null | grep -iE 'table|chain|dnat|masq|forward' | head -n 80; }
+command -v iptables >/dev/null 2>&1 && { echo "--- iptables -t nat -S ---"; ($TMO iptables -w 1 -t nat -S 2>/dev/null || $TMO iptables -t nat -S 2>/dev/null) | head -n 70; }
+command -v nft >/dev/null 2>&1 && { echo "--- nft list ruleset (dnat/masq) ---"; ($TMO nft -nn list ruleset 2>/dev/null || $TMO nft list ruleset 2>/dev/null) | grep -iE 'table|chain|dnat|masq|forward' | head -n 80; }
 `)
 	}
 
@@ -109,23 +159,139 @@ command -v nft >/dev/null 2>&1 && { echo "--- nft list ruleset (dnat/masq) ---";
 		b.WriteString(`echo "===DEEP:PERSIST==="
 echo "[运行中系统服务]"
 if command -v systemctl >/dev/null 2>&1; then
-systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null | head -n 45
+  $TMO systemctl list-units --type=service --state=running --no-pager --no-legend --plain 2>/dev/null | head -n 45
 elif command -v rc-status >/dev/null 2>&1; then
-rc-status 2>/dev/null | head -n 40
+  $TMO rc-status 2>/dev/null | head -n 40
 fi
 echo ""
 echo "[定时任务 /etc/crontab 与 /etc/cron.d]"
 grep -hvE '^[[:space:]]*(#|$)' /etc/crontab /etc/cron.d/* 2>/dev/null | head -n 35
 echo ""
 echo "[当前登录与最近 SSH 登录记录]"
-w 2>/dev/null | head -n 15
+($TMO w -i 2>/dev/null || $TMO w 2>/dev/null) | head -n 15
 echo "---"
-last -n 15 -a 2>/dev/null | head -n 20
+($TMO last -n 15 -i 2>/dev/null || $TMO last -n 15 2>/dev/null) | head -n 20
 `)
 	}
 
 	b.WriteString("echo \"===DEEP:END===\"\n")
 	return strings.ReplaceAll(b.String(), "\r\n", "\n")
+}
+
+func deepForensicsTimeoutSec(cfg Settings) int {
+	timeout := cfg.QGATimeoutSec
+	if timeout <= 6 {
+		return 6
+	}
+	if timeout > 8 {
+		return 8
+	}
+	return timeout
+}
+
+// DiagnoseDeepForensicsError translates PVE/QGA errors into precise Chinese
+// root-cause diagnoses, explicitly distinguishing mother-node reverse-agent
+// health from guest-internal qemu-ga failures.
+func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope string, err error, now time.Time) *DeepForensicsDiagnosis {
+	raw := ""
+	if err != nil {
+		raw = strings.TrimSpace(err.Error())
+	}
+	low := strings.ToLower(raw)
+	sc := NormalizeDeepScope(scope)
+	vmLabel := "目标虚拟机"
+	vmid := int32(0)
+	if svc != nil {
+		vmLabel = firstNonEmpty(svc.Hostname, svc.ID, vmLabel)
+		vmid = svc.VMID
+	}
+	diag := &DeepForensicsDiagnosis{
+		Scope:      sc,
+		RawError:   clipRunes(raw, 280),
+		OccurredAt: now.UTC().Format("2006-01-02T15:04:05Z"),
+	}
+
+	switch {
+	case strings.Contains(low, "关机") || strings.Contains(low, "stopped") ||
+		(strings.Contains(low, "not running") && !strings.Contains(low, "agent") && !strings.Contains(low, "qga") && !strings.Contains(low, "guest")):
+		diag.Kind = "guest_stopped"
+		diag.MotherNodeReachable = true
+		diag.ShortNotice = fmt.Sprintf("%s 当前处于关机状态，无法执行实时深入取证（已保留历史证据）。", vmLabel)
+		diag.Title = "无法执行实时深入取证：虚拟机当前未开机"
+		diag.Detail = "实时取证需要客机处于运行态且内部 qemu-guest-agent 在线；下方历史巡检报告不受影响。"
+
+	case strings.Contains(low, "windows"):
+		diag.Kind = "guest_windows"
+		diag.MotherNodeReachable = true
+		diag.ShortNotice = fmt.Sprintf("%s 为 Windows 实例，暂不支持 Linux 实时深入取证脚本。", vmLabel)
+		diag.Title = "暂不支持 Windows 客机深入取证"
+		diag.Detail = "当前实时深入取证脚本基于 POSIX /bin/sh 编写，仅适用于 Linux 客机；可继续依赖 PVE RRD 流量/CPU 指标审计。"
+
+	case strings.Contains(low, "permission check failed") || strings.Contains(low, "permission denied") || strings.Contains(low, " 403 "):
+		diag.Kind = "pve_permission"
+		diag.MotherNodeReachable = true
+		diag.ShortNotice = "母鸡 API 在线，但当前 PVE Token 缺少 QGA 执行权限（VM.GuestAgent.Unrestricted）。"
+		diag.Title = "PVE API Token 权限不足（母鸡反向 Agent 在线）"
+		diag.Detail = "✅ 母鸡反向 Agent / PVE API 通信正常，但 Proxmox 拒绝了 guest-exec 调用。\n请检查母鸡对应 API Token 是否已授予 VM.GuestAgent.Unrestricted（以及 VM.Monitor/VM.Audit）。"
+
+	case strings.Contains(low, "has been disabled") || strings.Contains(low, "exec disabled") ||
+		(strings.Contains(low, "guest-exec") && strings.Contains(low, "disabled")):
+		diag.Kind = "guest_qga_exec_disabled"
+		diag.MotherNodeReachable = true
+		diag.SuspectedEvasion = true
+		diag.ShortNotice = fmt.Sprintf("母鸡在线，但 %s 客机内 qemu-ga 已显式禁用 guest-exec（疑似规避审计）。", vmLabel)
+		diag.Title = "客机内部 qemu-ga 已禁用 guest-exec（疑似规避审计）"
+		diag.Detail = "✅ 母鸡反向 Agent / PVE API 通信正常；但客机内部 qemu-guest-agent 通过 --block-rpcs=guest-exec 屏蔽了只读取证命令。\n这本身属于高风险对抗信号，建议结合下方已固化的巡检证据及母鸡监控直接核查处置。"
+
+	case (strings.Contains(low, "guest-exec") && strings.Contains(low, "timeout")) ||
+		(strings.Contains(low, "qmp command 'guest-") && strings.Contains(low, "timeout")) ||
+		(strings.Contains(low, "qga command") && strings.Contains(low, "timeout")) ||
+		strings.Contains(low, "未返回取证输出") || strings.Contains(low, "客机探针执行异常"):
+		diag.Kind = "guest_qga_timeout"
+		diag.MotherNodeReachable = true
+		diag.ShortNotice = fmt.Sprintf("母鸡反向 Agent 在线，但客机 %s 内部 qemu-ga 响应超时（已保留上次巡检证据）。", vmLabel)
+		diag.Title = "母鸡反向 Agent 正常，客机内部 qemu-ga 响应超时"
+		diag.Detail = fmt.Sprintf(
+			"✅ 母鸡反向 Agent / PVE API 通信正常（proxmox: 500 ... 由母鸡 PVE 返回，并非母鸡掉线）；阻塞点在母鸡 QEMU 与客机 VM %d 内部 qemu-ga 串口之间。\n"+
+				"常见原因：单核客机负载打满、容器密集运行导致 virtio-serial 队列拥堵，或上一条 QGA 指令尚未释放。\n"+
+				"建议：等待 5–10 秒后先点单个轻量模块（如「📦 查小鸡/容器」或「📋 查进程树」）；若持续超时，可在母鸡终端执行 `qm guest cmd %d ping` 复核。下方已保留上次成功抓取的巡检证据。",
+			vmid, vmid,
+		)
+
+	case strings.Contains(low, "qemu guest agent is not running") ||
+		strings.Contains(low, "guest agent not available") ||
+		strings.Contains(low, "no qmp socket") ||
+		strings.Contains(low, "no qemu guest agent") ||
+		(strings.Contains(low, "agent") && strings.Contains(low, "not running")):
+		diag.Kind = "guest_qga_not_running"
+		diag.MotherNodeReachable = true
+		base := fmt.Sprintf(
+			"✅ 母鸡反向 Agent / PVE API 通信正常（proxmox: 500 ... 由母鸡 PVE 返回）；这里的 guest agent 指的是客机 %s（VM %d）操作系统内部的 qemu-ga，不是母鸡反向 idc-agent。\n"+
+				"母鸡当前探测不到客机内的 qemu-ga 串口响应：可能是客户在虚拟机内执行了 systemctl stop qemu-guest-agent，或客机单核负载过高导致 qemu-ga 暂未响应 QMP。",
+			vmLabel, vmid,
+		)
+		if prev != nil && prev.QGAStatus == "ok" && prev.RiskScore >= 60 {
+			diag.SuspectedEvasion = true
+			diag.ShortNotice = fmt.Sprintf("母鸡在线，但高危实例 %s 客机内 qemu-ga 已停止/失联（此前为在线，高度疑似规避审计）。", vmLabel)
+			diag.Title = "母鸡在线，但高危客机内部 qemu-ga 已停止/失联（疑似规避审计）"
+			diag.Detail = base + fmt.Sprintf(
+				"\n⚠️ 重点异常：该实例上次巡检时 QGA 状态为「在线」且已命中高风险（%d 分 · %s）。高危机器事后停掉 qemu-ga 本身属于强规避佐证；下方已固化的巡检铁证仍然有效，可直接用于工单核查或断电止损。",
+				prev.RiskScore, severityLabelZH(prev.Severity),
+			)
+		} else {
+			diag.ShortNotice = fmt.Sprintf("母鸡反向 Agent 在线，但客机 %s 内部 qemu-ga 当前未运行/未响应。", vmLabel)
+			diag.Title = "母鸡反向 Agent 正常，客机内部 qemu-ga 未运行/未响应"
+			diag.Detail = base + fmt.Sprintf("\n可在母鸡终端执行 `qm guest cmd %d ping` 验证客机内 QGA 状态；下方已保留上次巡检结果。", vmid)
+		}
+
+	default:
+		diag.Kind = "node_unreachable"
+		diag.MotherNodeReachable = false
+		diag.ShortNotice = fmt.Sprintf("未能连接到节点或执行前置校验失败（%s）。", clipRunes(raw, 120))
+		diag.Title = "节点或 API 前置调用异常"
+		diag.Detail = "本次错误未携带母鸡 PVE 返回的 QGA 状态码，可能是节点链路抖动、熔断器打开或服务状态变更。请稍后重试或检查节点在线状态。"
+	}
+	return diag
 }
 
 func deepSectionTitle(key string) string {
@@ -215,13 +381,7 @@ func RunDeepForensics(svc *sdk.Service, osMap map[string]string, cfg Settings, s
 		return nil, fmt.Errorf("该实例为 Windows 系统，暂不支持 Linux QGA 深入取证脚本")
 	}
 	sc := NormalizeDeepScope(scope)
-	timeout := cfg.QGATimeoutSec
-	if timeout < 12 {
-		timeout = 12
-	}
-	if timeout > 20 {
-		timeout = 20
-	}
+	timeout := deepForensicsTimeoutSec(cfg)
 	res, err := host.GuestExec(svc.ID, BuildDeepForensicsScript(sc), timeout)
 	if err != nil {
 		return nil, fmt.Errorf("QGA 实时取证失败：%s", err.Error())

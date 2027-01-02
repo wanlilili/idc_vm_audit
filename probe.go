@@ -15,7 +15,10 @@ func BuildGuestProbeScript() string {
 	preload := ldPreloadPath()
 	suspectRe := probeSuspectRegex()
 	script := fmt.Sprintf(`LC_ALL=C
+exec </dev/null
 SELF_PID=$$
+TMO=""
+command -v timeout >/dev/null 2>&1 && { timeout 1 true 2>/dev/null && TMO="timeout 2" || { timeout -t 1 true 2>/dev/null && TMO="timeout -t 2"; }; }
 echo "===SEC:META==="
 uname -srm 2>/dev/null
 cat /proc/uptime 2>/dev/null
@@ -35,7 +38,7 @@ echo "===SEC:VIRT==="
 [ -e /dev/vboxdrv ] && echo "DEV_VBOX=1" || echo "DEV_VBOX=0"
 [ -e /dev/net/tun ] && echo "DEV_TUN=1" || echo "DEV_TUN=0"
 echo "CPU_VIRT=$(grep -cE '(vmx|svm)' /proc/cpuinfo 2>/dev/null || echo 0)"
-echo "DETECT_VIRT=$(systemd-detect-virt 2>/dev/null || echo unknown)"
+echo "DETECT_VIRT=$($TMO systemd-detect-virt 2>/dev/null || echo unknown)"
 echo "===SEC:MODS==="
 awk '{print $1}' /proc/modules 2>/dev/null | head -n 160
 echo "===SEC:PANELS==="
@@ -51,20 +54,18 @@ done
 echo "===SEC:NS_GUESTS==="
 rns=$(readlink /proc/1/ns/pid 2>/dev/null)
 if [ -n "$rns" ]; then
-  nslist=""
-  for p in /proc/[0-9]*; do
-    pid=${p#/proc/}
-    ns=$(readlink "$p/ns/pid" 2>/dev/null) || continue
-    [ -n "$ns" ] && [ "$ns" != "$rns" ] || continue
-    nslist="$nslist
+nslist=""
+for p in /proc/[0-9]*; do
+pid=${p#/proc/}
+ns=$(readlink "$p/ns/pid" 2>/dev/null) || continue
+[ -n "$ns" ] && [ "$ns" != "$rns" ] || continue
+nslist="$nslist
 $ns"
-    comm=$(cat "$p/comm" 2>/dev/null)
-    case "$comm" in
-      systemd|init|sshd|sshd-*|dropbear) echo "NSINIT=$pid|$ns|$comm" ;;
-    esac
-  done
-  nsc=$(printf '%%s\n' "$nslist" | sed '/^$/d' | sort -u | wc -l)
-  echo "CHILD_NS_COUNT=$nsc"
+comm=$(cat "$p/comm" 2>/dev/null)
+case "$comm" in systemd|init|sshd|sshd-*|dropbear) echo "NSINIT=$pid|$ns|$comm";; esac
+done
+nsc=$(printf '%%s\n' "$nslist" | sed '/^$/d' | sort -u | wc -l)
+echo "CHILD_NS_COUNT=$nsc"
 fi
 [ -d /var/lib/docker/containers ] && echo "CLIDIR=docker:$(ls -1A /var/lib/docker/containers 2>/dev/null | wc -l)"
 [ -d /var/lib/containers/storage/overlay-containers ] && echo "CLIDIR=podman:$(ls -1A /var/lib/containers/storage/overlay-containers 2>/dev/null | wc -l)"
@@ -109,11 +110,11 @@ done | head -n 30
 echo "===SEC:NETDEV==="
 for d in /sys/class/net/*; do [ -e "$d" ] && basename "$d"; done 2>/dev/null | head -n 200
 ip_cmd=$(command -v ip 2>/dev/null || ([ -x /sbin/ip ] && echo /sbin/ip) || true)
-[ -n "$ip_cmd" ] && "$ip_cmd" -4 -o addr show 2>/dev/null | awk '{sub(/@.*/,"",$2);split($4,a,"/");if(a[1]!="")print "IFADDR="$2"|"a[1]}' | head -n 40
+[ -n "$ip_cmd" ] && $TMO "$ip_cmd" -4 -o addr show 2>/dev/null | awk '{sub(/@.*/,"",$2);split($4,a,"/");if(a[1]!="")print "IFADDR="$2"|"a[1]}' | head -n 40
 echo "===SEC:NAT==="
 echo "IPFWD=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
-command -v iptables >/dev/null 2>&1 && { iptables -t nat -S PREROUTING 2>/dev/null | head -n 80; iptables -t nat -S POSTROUTING 2>/dev/null | grep -i MASQUERADE | head -n 30; }
-command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -iE 'dnat|masq' | head -n 80
+command -v iptables >/dev/null 2>&1 && { $TMO iptables -w 1 -t nat -S PREROUTING 2>/dev/null | head -n 80; $TMO iptables -w 1 -t nat -S POSTROUTING 2>/dev/null | grep -i MASQUERADE | head -n 30; }
+command -v nft >/dev/null 2>&1 && ($TMO nft -nn list ruleset 2>/dev/null || $TMO nft list ruleset 2>/dev/null) | grep -iE 'dnat|masq' | head -n 80
 echo "===SEC:SOCK==="
 cat /proc/net/sockstat 2>/dev/null | head -n 10
 echo "CONNTRACK=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)"
