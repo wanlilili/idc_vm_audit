@@ -18,8 +18,10 @@
    - 批量巡检采用 `job.enqueue` + `RequeueAfter` 多阶段状态机（每阶段最多 6 台或 40s），不触发宿主超时或内存压力。
    - 默认每 4 小时定时巡检（`auto_patrol`），新开通机器 10 分钟后自动执行首次基线审计。
    - 告警通过 `notify.staff_alert`（`ops` 或 `admin` 通道）推送，内置冷却时间防刷屏，联动 `service.reinstalled` / `service.migrated` / `service.suspended` / `service.unsuspended` / `service.terminated` 全生命周期事件。
-4. **一键取证、多节点态势、CSV 导出与人工止损**
-   - 内嵌 1 小时 RRD 趋势图、多节点安全态势分布与节点筛选、一键复制取证报告与 CSV 报表、细粒度白名单豁免（`nested_virt` / `containers` / `network_abuse` / `resource_abuse` / `all`）。
+4. **白话报告、一键实时深入取证、多节点态势、CSV 导出与人工止损**
+   - 内嵌 **白话审计解读与复核指南**、自动去重中文 **NAT 端口转发翻译**、**巡检 Top 进程快照** 与 **双版一键复制报告**（「客户违规告知单·通俗工单版」+「管理员技术取证报告·中文注释版」）。
+   - 提供 5 种纯只读 **QGA 实时深入取证** 按钮（`all` 全套 / `virt` Incus·LXC·Docker·子命名空间内核直读小鸡清单 / `procs` 完整进程树与 `/proc/*/exe` / `net` 监听端口与 NAT 全表 / `persist` 服务·定时任务·SSH 登录记录），后台与服务器详情页均可一键直采并缓存 24 小时。
+   - 内嵌 1 小时 RRD 趋势图、多节点安全态势分布与节点筛选、CSV 报表导出、细粒度白名单豁免（`nested_virt` / `containers` / `network_abuse` / `resource_abuse` / `all`）。
    - 关机与强制断电（`ConfirmInput: "STOP"`）仅允许管理员在前台交互界面触发，绝不在后台任务中自动执行。
 
 ## 安装与启用
@@ -41,6 +43,7 @@
 | `GET` | `report` | `service_id` | 获取单台实例的完整取证报告 |
 | `POST` | `scan` | `service_id` 或 `mode=all\|risky` | 同步执行单机审计或排队后台多阶段批量巡检 |
 | `GET` | `export` | `min_level` / `category` / `node_id` | 导出审计汇总 CSV 报表 |
+| `POST` | `forensics` | `service_id` / `scope=all\|virt\|procs\|net\|persist` | 执行只读 QGA 实时深入取证并缓存 24 小时 |
 
 ## 本地构建
 

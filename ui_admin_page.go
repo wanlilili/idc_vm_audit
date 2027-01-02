@@ -65,6 +65,36 @@ func handleAdminPage(req *sdk.Request, cfg Settings) *sdk.Response {
 	case "inspect":
 		inspectID = strings.TrimSpace(req.Input["service_id"])
 
+	case "deep_inspect":
+		sid := firstNonEmpty(req.Input["service_id"], inspectID)
+		if sid == "" {
+			return &sdk.Response{UserError: "缺少服务 ID"}
+		}
+		svc, err := host.GetService(sid)
+		if err != nil || svc == nil {
+			return &sdk.Response{UserError: "未找到对应虚拟机服务"}
+		}
+		scope := NormalizeDeepScope(req.Input["scope"])
+		rec, derr := RunDeepForensics(svc, loadTemplateOSMap(), cfg, scope, actorLabel)
+		if derr != nil {
+			return &sdk.Response{UserError: derr.Error(), Error: derr.Error()}
+		}
+		inspectID = sid
+		notice = &sdk.Notice{
+			Tone: "success",
+			Text: fmt.Sprintf("实时深入取证完成：%s（%s，共 %d 个模块，解析 %d 条去重 NAT 规则）",
+				svc.Hostname, deepScopeLabelZH(scope), len(rec.Sections), len(rec.NATDecoded)),
+		}
+		audit = fmt.Sprintf("vm_audit deep_inspect %s scope=%s sections=%d", sid, scope, len(rec.Sections))
+
+	case "clear_deep":
+		sid := firstNonEmpty(req.Input["service_id"], inspectID)
+		if sid != "" {
+			DeleteDeepForensics(sid)
+			inspectID = sid
+			notice = &sdk.Notice{Tone: "info", Text: "已清除该实例缓存的实时深入取证记录"}
+		}
+
 	case "close_inspect":
 		inspectID = ""
 
@@ -466,21 +496,38 @@ func buildInspectDetailBlocks(serviceID, activeTab string) []sdk.Block {
 			Title: fmt.Sprintf("取证详情：%s（风险评分 %d · %s）", rep.Hostname, rep.RiskScore, severityLabelZH(rep.Severity)),
 			Text:  firstNonEmpty(rep.TopRuleTitle, "未命中违规规则；客机探针与 PVE RRD 指标均在安全基线内。"),
 		},
-		{
-			Type:  "kv",
-			Title: "实例与探针上下文",
-			Items: []sdk.KV{
-				{Label: "主机名 / VMID", Value: fmt.Sprintf("%s (VMID %d)", rep.Hostname, rep.VMID), Mono: true},
-				{Label: "客户邮箱", Value: firstNonEmpty(rep.UserEmail, "-")},
-				{Label: "节点 / IP", Value: fmt.Sprintf("%s · %s", rep.NodeName, firstNonEmpty(rep.IPv4, "-")), Mono: true},
-				{Label: "QGA 状态", Value: qgaStatusLabel(rep.QGAStatus), Tone: qgaStatusTone(rep.QGAStatus)},
-				{Label: "1h CPU 均值/峰值", Value: fmt.Sprintf("%.1f%% / %.1f%%", rep.RRD.AvgCPUPct, rep.RRD.MaxCPUPct), Mono: true},
-				{Label: "1h 出向均值/峰值", Value: fmt.Sprintf("%.1f / %.1f Mbps", rep.RRD.AvgNetOutMbps, rep.RRD.MaxNetOutMbps), Mono: true},
-				{Label: "1h 磁盘IO均值/峰值", Value: fmt.Sprintf("%.1f / %.1f MB/s", rep.RRD.AvgDiskIOMbps, rep.RRD.MaxDiskIOMbps), Mono: true},
-				{Label: "审计时间", Value: rep.ScannedAt, Mono: true},
-			},
-		},
 	}
+
+	// Plain-Chinese explanation card (so non-kernel admins and customers immediately understand!)
+	headline, bullets, verifyHint := ExplainReportPlainly(rep)
+	explainText := headline
+	if len(bullets) > 0 {
+		explainText += "\n\n" + strings.Join(bullets, "\n")
+	}
+	if verifyHint != "" {
+		explainText += "\n\n复核建议：" + verifyHint
+	}
+	out = append(out, sdk.Block{
+		Type:  "callout",
+		Tone:  severityTone(rep.Severity),
+		Title: "白话审计解读与复核指南",
+		Text:  explainText,
+	})
+
+	out = append(out, sdk.Block{
+		Type:  "kv",
+		Title: "实例与探针上下文",
+		Items: []sdk.KV{
+			{Label: "主机名 / VMID", Value: fmt.Sprintf("%s (VMID %d)", rep.Hostname, rep.VMID), Mono: true},
+			{Label: "客户邮箱", Value: firstNonEmpty(rep.UserEmail, "-")},
+			{Label: "节点 / IP", Value: fmt.Sprintf("%s · %s", rep.NodeName, firstNonEmpty(rep.IPv4, "-")), Mono: true},
+			{Label: "QGA 状态", Value: qgaStatusLabel(rep.QGAStatus), Tone: qgaStatusTone(rep.QGAStatus)},
+			{Label: "1h CPU 均值/峰值", Value: fmt.Sprintf("%.1f%% / %.1f%%", rep.RRD.AvgCPUPct, rep.RRD.MaxCPUPct), Mono: true},
+			{Label: "1h 出向均值/峰值", Value: fmt.Sprintf("%.1f / %.1f Mbps", rep.RRD.AvgNetOutMbps, rep.RRD.MaxNetOutMbps), Mono: true},
+			{Label: "1h 磁盘IO均值/峰值", Value: fmt.Sprintf("%.1f / %.1f MB/s", rep.RRD.AvgDiskIOMbps, rep.RRD.MaxDiskIOMbps), Mono: true},
+			{Label: "审计时间", Value: rep.ScannedAt, Mono: true},
+		},
+	})
 
 	if len(rep.Findings) > 0 {
 		rows := make([]sdk.Row, 0, len(rep.Findings))
@@ -507,6 +554,47 @@ func buildInspectDetailBlocks(serviceID, activeTab string) []sdk.Block {
 			Columns: []string{"等级", "类别", "分值", "规则", "证据摘要"},
 			Rows:    rows,
 		})
+	}
+
+	// Patrol-time Top Processes snapshot (if captured)
+	if rep.ProbeSnapshot != nil && len(rep.ProbeSnapshot.TopProcs) > 0 {
+		procRows := make([]sdk.Row, 0, len(rep.ProbeSnapshot.TopProcs))
+		for i, pr := range rep.ProbeSnapshot.TopProcs {
+			if i >= 15 {
+				break
+			}
+			procRows = append(procRows, sdk.Row{
+				Cells: []sdk.Cell{
+					{Text: pr.PID, Mono: true},
+					{Text: fmt.Sprintf("%.1f%%", pr.CPU), Mono: true},
+					{Text: fmt.Sprintf("%.1f%%", pr.Mem), Mono: true},
+					{Text: pr.Comm, Mono: true},
+					{Text: pr.Args, Mono: true},
+				},
+			})
+		}
+		out = append(out, sdk.Block{
+			Type:    "table",
+			Title:   fmt.Sprintf("巡检时进程快照（Top %d）", len(procRows)),
+			Columns: []string{"PID", "CPU%", "MEM%", "进程名", "启动命令行"},
+			Rows:    procRows,
+		})
+	}
+
+	// On-demand read-only live deep forensics action bar
+	out = append(out, sdk.Block{
+		Type: "actions",
+		Buttons: []sdk.Button{
+			{Label: "🔍 一键全套深入取证", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "all", "tab": activeTab}, Style: "primary"},
+			{Label: "📦 查小鸡/容器/虚拟机清单", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "virt", "tab": activeTab}, Style: "secondary"},
+			{Label: "📋 查完整进程与进程树", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "procs", "tab": activeTab}, Style: "secondary"},
+			{Label: "🌐 查监听端口与NAT全表", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "net", "tab": activeTab}, Style: "secondary"},
+			{Label: "🔐 查服务·定时任务·登录记录", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "persist", "tab": activeTab}, Style: "secondary"},
+		},
+	})
+
+	if deep, dok, _ := LoadDeepForensics(serviceID); dok && deep != nil {
+		out = append(out, buildDeepForensicsBlocks(deep, serviceID, activeTab)...)
 	}
 
 	// 1-hour PVE RRD telemetry chart
@@ -539,16 +627,34 @@ func buildInspectDetailBlocks(serviceID, activeTab string) []sdk.Block {
 		})
 	}
 
+	noticeText := rep.CustomerNotice
+	if noticeText == "" {
+		noticeText = FormatCustomerNotice(rep)
+	}
+	if noticeText != "" {
+		out = append(out, sdk.Block{
+			Type: "code",
+			Code: &sdk.CodeBlockSpec{
+				Title:     "可直接发给客户的违规告知单（通俗工单版）",
+				Filename:  fmt.Sprintf("notice-%s.txt", rep.Hostname),
+				Language:  "text",
+				Code:      noticeText,
+				CopyLabel: "复制客户告知单",
+				MaxLines:  14,
+			},
+		})
+	}
+
 	if rep.ProbeSummary != "" {
 		out = append(out, sdk.Block{
 			Type: "code",
 			Code: &sdk.CodeBlockSpec{
-				Title:     "可复制取证报告（工单/滥用通知）",
+				Title:     "管理员技术取证报告（中文注释版）",
 				Filename:  fmt.Sprintf("audit-%s.txt", rep.Hostname),
 				Language:  "text",
 				Code:      rep.ProbeSummary,
-				CopyLabel: "复制报告",
-				MaxLines:  18,
+				CopyLabel: "复制技术报告",
+				MaxLines:  20,
 			},
 		})
 	}
@@ -1002,6 +1108,8 @@ func incidentKindLabel(kind string) string {
 		return "白名单"
 	case "ack":
 		return "人工核查"
+	case "forensics":
+		return "深入取证"
 	case "scan_summary":
 		return "巡检完成"
 	default:
@@ -1113,6 +1221,51 @@ func buildNodePosture(services []sdk.Service, sumByID map[string]AuditSummary, c
 		Rows:    rows,
 	}
 	return opts, blk
+}
+
+func buildDeepForensicsBlocks(deep *DeepForensicsRecord, serviceID, activeTab string) []sdk.Block {
+	var blocks []sdk.Block
+	blocks = append(blocks, sdk.Block{
+		Type:  "callout",
+		Tone:  "info",
+		Title: fmt.Sprintf("实时深入取证结果：%s（%s）", deepScopeLabelZH(deep.Scope), deep.CapturedAt),
+		Text:  fmt.Sprintf("操作人：%s · 仅执行只读命令，未修改客机配置或读取敏感凭证（24 小时内有效缓存）。", firstNonEmpty(deep.CapturedBy, "admin")),
+	})
+	if len(deep.NATDecoded) > 0 {
+		blocks = append(blocks, sdk.Block{
+			Type: "code",
+			Code: &sdk.CodeBlockSpec{
+				Title:     fmt.Sprintf("自动翻译：去重后的端口转发映射（共 %d 条）", len(deep.NATDecoded)),
+				Filename:  fmt.Sprintf("nat-decoded-%s.txt", deep.Hostname),
+				Language:  "text",
+				Code:      strings.Join(deep.NATDecoded, "\n"),
+				CopyLabel: "复制转发清单",
+				MaxLines:  16,
+			},
+		})
+	}
+	for _, sec := range deep.Sections {
+		blocks = append(blocks, sdk.Block{
+			Type: "code",
+			Code: &sdk.CodeBlockSpec{
+				Title:     sec.Title,
+				Filename:  fmt.Sprintf("deep-%s-%s.txt", strings.ToLower(sec.Key), deep.Hostname),
+				Language:  "text",
+				Code:      sec.Content,
+				CopyLabel: "复制此模块",
+				MaxLines:  18,
+			},
+		})
+	}
+	if activeTab != "" {
+		blocks = append(blocks, sdk.Block{
+			Type: "actions",
+			Buttons: []sdk.Button{
+				{Label: "清除深入取证缓存", Action: "clear_deep", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "tab": activeTab}, Style: "ghost"},
+			},
+		})
+	}
+	return blocks
 }
 
 func csvSafeCell(s string) string {

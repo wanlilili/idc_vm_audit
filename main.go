@@ -39,6 +39,23 @@ func handle(req *sdk.Request) *sdk.Response {
 		return handleEvent(req, cfg)
 	case sdk.KindAPI:
 		return handleAdminAPI(req, cfg)
+	case "forensics":
+		sid := strings.TrimSpace(req.Input["service_id"])
+		if sid == "" {
+			return &sdk.Response{StatusCode: 400, UserError: "service_id is required", Data: map[string]any{"error": "service_id is required"}}
+		}
+		svc, err := host.GetService(sid)
+		if err != nil || svc == nil {
+			return &sdk.Response{StatusCode: 404, Data: map[string]any{"error": "service not found"}}
+		}
+		scope := NormalizeDeepScope(req.Input["scope"])
+		actorLabel := "api:" + firstNonEmpty(req.Actor.Email, req.Actor.ID, "staff")
+		rec, ferr := RunDeepForensics(svc, loadTemplateOSMap(), cfg, scope, actorLabel)
+		if ferr != nil {
+			return &sdk.Response{StatusCode: 500, UserError: ferr.Error(), Error: ferr.Error(), Data: map[string]any{"error": ferr.Error()}}
+		}
+		return &sdk.Response{StatusCode: 200, Data: map[string]any{"forensics": rec}}
+
 	default:
 		return &sdk.Response{Hidden: true, Error: "unsupported request kind"}
 	}
@@ -53,6 +70,23 @@ func handleJob(req *sdk.Request, cfg Settings) *sdk.Response {
 		return RunFleetScanJob(req, cfg)
 	case jobKindSingleScan:
 		return RunSingleScanJob(req, cfg)
+	case "forensics":
+		sid := strings.TrimSpace(req.Input["service_id"])
+		if sid == "" {
+			return &sdk.Response{StatusCode: 400, UserError: "service_id is required", Data: map[string]any{"error": "service_id is required"}}
+		}
+		svc, err := host.GetService(sid)
+		if err != nil || svc == nil {
+			return &sdk.Response{StatusCode: 404, Data: map[string]any{"error": "service not found"}}
+		}
+		scope := NormalizeDeepScope(req.Input["scope"])
+		actorLabel := "api:" + firstNonEmpty(req.Actor.Email, req.Actor.ID, "staff")
+		rec, ferr := RunDeepForensics(svc, loadTemplateOSMap(), cfg, scope, actorLabel)
+		if ferr != nil {
+			return &sdk.Response{StatusCode: 500, UserError: ferr.Error(), Error: ferr.Error(), Data: map[string]any{"error": ferr.Error()}}
+		}
+		return &sdk.Response{StatusCode: 200, Data: map[string]any{"forensics": rec}}
+
 	default:
 		return &sdk.Response{Error: "unknown job kind: " + req.Job.Kind}
 	}
@@ -101,6 +135,7 @@ func handleEvent(req *sdk.Request, cfg Settings) *sdk.Response {
 			_ = host.KVDelete(prefixSummary + sid)
 			_ = host.KVDelete(prefixReport + sid)
 			_ = host.KVDelete(prefixCooldown + sid)
+			DeleteDeepForensics(sid)
 			if cfg.InScope(req.Service) {
 				hourBucket := host.Now().UTC().Format("2006010215")
 				_, err := host.JobEnqueue(jobKindSingleScan,
@@ -345,6 +380,23 @@ func handleAdminAPI(req *sdk.Request, cfg Settings) *sdk.Response {
 				"generated_at": host.Now().UTC().Format("2006-01-02T15:04:05Z"),
 			},
 		}
+
+	case "forensics":
+		sid := strings.TrimSpace(req.Input["service_id"])
+		if sid == "" {
+			return &sdk.Response{StatusCode: 400, UserError: "service_id is required", Data: map[string]any{"error": "service_id is required"}}
+		}
+		svc, err := host.GetService(sid)
+		if err != nil || svc == nil {
+			return &sdk.Response{StatusCode: 404, Data: map[string]any{"error": "service not found"}}
+		}
+		scope := NormalizeDeepScope(req.Input["scope"])
+		actorLabel := "api:" + firstNonEmpty(req.Actor.Email, req.Actor.ID, "staff")
+		rec, ferr := RunDeepForensics(svc, loadTemplateOSMap(), cfg, scope, actorLabel)
+		if ferr != nil {
+			return &sdk.Response{StatusCode: 500, UserError: ferr.Error(), Error: ferr.Error(), Data: map[string]any{"error": ferr.Error()}}
+		}
+		return &sdk.Response{StatusCode: 200, Data: map[string]any{"forensics": rec}}
 
 	default:
 		return &sdk.Response{StatusCode: 404, Data: map[string]any{"error": fmt.Sprintf("unknown endpoint: %s", req.Endpoint)}}

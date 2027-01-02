@@ -645,6 +645,9 @@ func ReapplyWhitelistToReport(rep *AuditReport, wl *WhitelistEntry) {
 	rep.Categories = cats
 	rep.TopRuleTitle = topTitle
 	rep.FindingCount = activeCount
+	_, bullets, _ := ExplainReportPlainly(rep)
+	rep.PlainExplanation = bullets
+	rep.CustomerNotice = FormatCustomerNotice(rep)
 	rep.ProbeSummary = FormatProbeSummary(rep)
 }
 

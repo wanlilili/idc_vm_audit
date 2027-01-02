@@ -246,8 +246,31 @@ type AuditReport struct {
 	RRD           RRDStats            `json:"rrd"`
 	RRDSeries     *sdk.MetricsResult  `json:"rrd_series,omitempty"`
 	Findings      []AuditFinding      `json:"findings,omitempty"`
-	ProbeSummary  string              `json:"probe_summary,omitempty"`
-	ProbeSnapshot *GuestProbeSnapshot `json:"probe_snapshot,omitempty"`
+	ProbeSummary     string              `json:"probe_summary,omitempty"`
+	CustomerNotice   string              `json:"customer_notice,omitempty"`
+	PlainExplanation []string            `json:"plain_explanation,omitempty"`
+	ProbeSnapshot    *GuestProbeSnapshot `json:"probe_snapshot,omitempty"`
+}
+
+// DeepForensicsSection stores one readable read-only section captured on demand.
+type DeepForensicsSection struct {
+	Key     string `json:"key"`
+	Title   string `json:"title"`
+	Content string `json:"content"`
+}
+
+// DeepForensicsRecord holds the latest on-demand live QGA deep-forensics capture.
+type DeepForensicsRecord struct {
+	ServiceID  string                 `json:"service_id"`
+	Hostname   string                 `json:"hostname"`
+	VMID       int32                  `json:"vmid,omitempty"`
+	NodeName   string                 `json:"node_name,omitempty"`
+	IPv4       string                 `json:"ipv4,omitempty"`
+	Scope      string                 `json:"scope"`
+	CapturedAt string                 `json:"captured_at"`
+	CapturedBy string                 `json:"captured_by"`
+	NATDecoded []string               `json:"nat_decoded,omitempty"`
+	Sections   []DeepForensicsSection `json:"sections"`
 }
 
 // WhitelistEntry exempts a service from selected or all risk categories.

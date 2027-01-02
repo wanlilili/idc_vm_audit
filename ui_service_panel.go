@@ -30,6 +30,18 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 		notice = &sdk.Notice{Tone: severityTone(rep.Severity), Text: txt}
 		audit = fmt.Sprintf("vm_audit service_panel scan %s score=%d", svc.ID, rep.RiskScore)
 
+	case "deep_inspect":
+		scope := NormalizeDeepScope(req.Input["scope"])
+		rec, err := RunDeepForensics(svc, loadTemplateOSMap(), cfg, scope, actorLabel)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error(), Error: err.Error()}
+		}
+		notice = &sdk.Notice{
+			Tone: "success",
+			Text: fmt.Sprintf("深入取证完成：%s（%d 个模块，解析 %d 条去重 NAT 规则）", deepScopeLabelZH(scope), len(rec.Sections), len(rec.NATDecoded)),
+		}
+		audit = fmt.Sprintf("vm_audit service_panel deep_inspect %s scope=%s", svc.ID, scope)
+
 	case "whitelist_save":
 		scope := strings.TrimSpace(req.Input["scope"])
 		switch scope {
@@ -118,6 +130,20 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 			Title: fmt.Sprintf("风险评分：%d（%s）", rep.RiskScore, severityLabelZH(rep.Severity)),
 			Text:  firstNonEmpty(rep.TopRuleTitle, "未检测到二次虚拟化、挖矿、发包扫描或持续异常资源占用。"),
 		})
+		headline, bullets, verifyHint := ExplainReportPlainly(rep)
+		explainText := headline
+		if len(bullets) > 0 {
+			explainText += "\n\n" + strings.Join(bullets, "\n")
+		}
+		if verifyHint != "" {
+			explainText += "\n\n" + verifyHint
+		}
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  severityTone(rep.Severity),
+			Title: "白话审计解读",
+			Text:  explainText,
+		})
 		items := []sdk.KV{
 			{Label: "QGA 状态", Value: qgaStatusLabel(rep.QGAStatus), Tone: qgaStatusTone(rep.QGAStatus)},
 			{Label: "1h CPU 均值/峰值", Value: fmt.Sprintf("%.1f%% / %.1f%%", rep.RRD.AvgCPUPct, rep.RRD.MaxCPUPct), Mono: true},
@@ -155,23 +181,48 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 			})
 		}
 
+		if rep.FindingCount > 0 {
+			noticeText := rep.CustomerNotice
+			if noticeText == "" {
+				noticeText = FormatCustomerNotice(rep)
+			}
+			blocks = append(blocks, sdk.Block{
+				Type: "code",
+				Code: &sdk.CodeBlockSpec{
+					Title:     "客户违规告知单（通俗工单版）",
+					Filename:  fmt.Sprintf("notice-%s.txt", svc.Hostname),
+					Language:  "text",
+					Code:      noticeText,
+					CopyLabel: "复制告知单",
+					MaxLines:  12,
+				},
+			})
+		}
 		if rep.FindingCount > 0 && rep.ProbeSummary != "" {
 			blocks = append(blocks, sdk.Block{
 				Type: "code",
 				Code: &sdk.CodeBlockSpec{
-					Title:     "取证摘要（一键复制）",
+					Title:     "技术取证报告（中文注释版）",
 					Filename:  fmt.Sprintf("audit-%s.txt", svc.Hostname),
 					Language:  "text",
 					Code:      rep.ProbeSummary,
-					CopyLabel: "复制证据",
+					CopyLabel: "复制技术报告",
 					MaxLines:  14,
 				},
 			})
 		}
 	}
 
+	if deep, dok, _ := LoadDeepForensics(svc.ID); dok && deep != nil {
+		blocks = append(blocks, buildDeepForensicsBlocks(deep, svc.ID, "")...)
+	}
+
 	btns := []sdk.Button{
 		{Label: "立即深度审计", Action: "scan_one", Style: "primary"},
+		{Label: "🔍 全套深入取证", Action: "deep_inspect", Values: map[string]string{"scope": "all"}, Style: "secondary"},
+		{Label: "📦 查小鸡/容器", Action: "deep_inspect", Values: map[string]string{"scope": "virt"}, Style: "secondary"},
+		{Label: "📋 查进程树", Action: "deep_inspect", Values: map[string]string{"scope": "procs"}, Style: "secondary"},
+		{Label: "🌐 查端口/NAT", Action: "deep_inspect", Values: map[string]string{"scope": "net"}, Style: "secondary"},
 	}
 	if wl != nil {
 		btns = append(btns, sdk.Button{

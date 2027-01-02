@@ -1,7 +1,7 @@
 {
   "id": "idc_vm_audit",
   "name": "PVE 虚拟机安全审计",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "wanlilili",
   "description": "管理员专用的 PVE 虚拟机安全与合规审计中心：基于 QGA 单次只读探针与 PVE 1h RRD 指标交叉印证，覆盖二次虚拟化/面板/容器运行时、恶意挖矿与无文件/伪内核线程/LKM Rootkit/UID0 后门、L2 IP 劫持/ARP 欺骗、25 端口发信/出向爆破/DDoS/UDP 洪水/Tor 中继、持续资源过载及 QGA 封禁逃逸，支持全生命周期事件联动、多节点态势、细粒度白名单与 CSV 导出。",
   "abi": 1,
@@ -69,6 +69,12 @@
       "scope": "admin",
       "methods": ["GET"],
       "rate_limit": 60
+    },
+    {
+      "name": "forensics",
+      "scope": "admin",
+      "methods": ["POST"],
+      "rate_limit": 20
     }
   ],
   "config": [

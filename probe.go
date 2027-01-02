@@ -450,42 +450,80 @@ func ParseGuestProbe(stdout string) (*GuestProbeSnapshot, error) {
 	return snap, nil
 }
 
-// FormatProbeSummary builds a concise human-readable forensic snippet for
-// 1-click copy into tickets or abuse notices.
+// FormatProbeSummary builds a clear Chinese-annotated technical forensic report
+// for 1-click copy into tickets or internal investigations.
 func FormatProbeSummary(rep *AuditReport) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[idc_vm_audit] %s (VMID=%d, Node=%s, IP=%s)\n", rep.Hostname, rep.VMID, rep.NodeName, rep.IPv4)
-	fmt.Fprintf(&b, "Time: %s | Risk: %d (%s) | QGA: %s\n", rep.ScannedAt, rep.RiskScore, severityLabelZH(rep.Severity), rep.QGAStatus)
+	b.WriteString("【实例概览】\n")
+	fmt.Fprintf(&b, "实例：%s（VMID=%d · 节点=%s · IP=%s）\n", rep.Hostname, rep.VMID, rep.NodeName, firstNonEmpty(rep.IPv4, "-"))
+	fmt.Fprintf(&b, "时间：%s | 风险评分：%d（%s） | QGA：%s\n", rep.ScannedAt, rep.RiskScore, severityLabelZH(rep.Severity), qgaStatusLabel(rep.QGAStatus))
 	if rep.RRD.Samples > 0 {
-		fmt.Fprintf(&b, "RRD(1h,%dpts): CPU avg=%.1f%% max=%.1f%% | NetOut avg=%.1f max=%.1f Mbps | DiskIO avg=%.1f max=%.1f MB/s\n",
+		b.WriteString("\n【1h PVE 资源指标】\n")
+		fmt.Fprintf(&b, "采样点数：%d | CPU 均值=%.1f%%（峰值 %.1f%%） | 出向均值=%.1f（峰值 %.1f）Mbps | 磁盘IO均值=%.1f（峰值 %.1f）MB/s\n",
 			rep.RRD.Samples, rep.RRD.AvgCPUPct, rep.RRD.MaxCPUPct,
 			rep.RRD.AvgNetOutMbps, rep.RRD.MaxNetOutMbps,
 			rep.RRD.AvgDiskIOMbps, rep.RRD.MaxDiskIOMbps)
 	}
 	if rep.QGAError != "" {
-		fmt.Fprintf(&b, "QGA Error: %s\n", rep.QGAError)
+		fmt.Fprintf(&b, "QGA 错误：%s\n", rep.QGAError)
 	}
 	if s := rep.ProbeSnapshot; s != nil {
-		fmt.Fprintf(&b, "Guest: %s | Load=%.2f/%.2f/%.2f | Cores=%d | Procs=%d | Virt=%s | /dev/kvm=%v | IPFWD=%v\n",
-			firstNonEmpty(s.Uname, "linux"), s.Load1, s.Load5, s.Load15, s.CPUCores, s.ProcCount, s.DetectVirt, s.HasDevKVM, s.IPForward)
-		fmt.Fprintf(&b, "Isolation: child_pid_ns=%d | ns_init_procs=%d | dnat=%d (ssh=%d) | syn_sent=%d | smtp25=%d/%d | brute=%d/%d | tcp_inuse=%d | udp_inuse=%d | conntrack=%d\n",
-			s.ChildPIDNSCount, len(s.ChildPIDNSInitProcs), s.DNATCount, s.DNATSSHCount, s.SYNSentCount,
-			s.OutSMTP25Targets, s.OutSMTP25Conns, s.OutBruteTargets, s.OutBruteConns,
+		b.WriteString("\n【客机环境与隔离统计（中文释义）】\n")
+		fmt.Fprintf(&b, "系统：%s | 负载(1/5/15m)=%.2f/%.2f/%.2f | CPU核数=%d | 进程总数=%d | 虚拟化=%s\n",
+			firstNonEmpty(s.Uname, "linux"), s.Load1, s.Load5, s.Load15, s.CPUCores, s.ProcCount, firstNonEmpty(s.DetectVirt, "unknown"))
+		kvmText := "否"
+		if s.HasDevKVM {
+			kvmText = "是（仅透传设备时为0分提示）"
+		}
+		ipfwdText := "关闭"
+		if s.IPForward {
+			ipfwdText = "开启（可转发流量给内部容器/子机）"
+		}
+		fmt.Fprintf(&b, "透传/dev/kvm：%s | 内核IP转发：%s\n", kvmText, ipfwdText)
+		fmt.Fprintf(&b, "隔离统计：独立子系统(PID命名空间)=%d 个 | 含init/sshd进程=%d 个 | NAT转发规则=%d 条（映射SSH:22=%d 条）\n",
+			s.ChildPIDNSCount, len(s.ChildPIDNSInitProcs), s.DNATCount, s.DNATSSHCount)
+		fmt.Fprintf(&b, "网络统计：半开SYN_SENT=%d | 出向25端口=%d目标/%d连接 | 出向爆破端口=%d目标/%d连接 | TCP并发=%d | UDP并发=%d | 连接追踪=%d\n",
+			s.SYNSentCount, s.OutSMTP25Targets, s.OutSMTP25Conns, s.OutBruteTargets, s.OutBruteConns,
 			s.TCPInUse, s.UDPInUse, s.ConntrackCount)
 		if len(s.ExtraUID0Users) > 0 {
-			fmt.Fprintf(&b, "ExtraUID0: %s\n", strings.Join(s.ExtraUID0Users, ", "))
+			fmt.Fprintf(&b, "异常UID=0账号：%s\n", strings.Join(s.ExtraUID0Users, ", "))
 		}
 		if len(s.FakeKthreads) > 0 {
-			fmt.Fprintf(&b, "FakeKthreads: %s\n", strings.Join(s.FakeKthreads, "; "))
+			fmt.Fprintf(&b, "伪装内核线程：%s\n", strings.Join(s.FakeKthreads, "; "))
 		}
 		if len(s.SuspiciousExes) > 0 {
-			fmt.Fprintf(&b, "SuspiciousExes: %s\n", strings.Join(s.SuspiciousExes, "; "))
+			fmt.Fprintf(&b, "无文件/隐藏临时目录进程：%s\n", strings.Join(s.SuspiciousExes, "; "))
 		}
 		if len(s.PanelMarkers) > 0 {
-			fmt.Fprintf(&b, "Panels: %s\n", strings.Join(s.PanelMarkers, ", "))
+			fmt.Fprintf(&b, "管理面板标记：%s\n", strings.Join(s.PanelMarkers, ", "))
+		}
+		if len(s.NATSampleLines) > 0 {
+			b.WriteString("\n【NAT 端口转发解读与抽样】\n")
+			decoded := DecodeUniqueNATRules(s.NATSampleLines, 8)
+			if len(decoded) > 0 {
+				for _, d := range decoded {
+					fmt.Fprintf(&b, "  • %s\n", d)
+				}
+			}
+			b.WriteString("  原始规则抽样：\n")
+			for i, l := range s.NATSampleLines {
+				if i >= 6 {
+					break
+				}
+				fmt.Fprintf(&b, "    - %s\n", l)
+			}
+		}
+		if len(s.TopProcs) > 0 {
+			b.WriteString("\n【高占用/主要进程快照（Top 8）】\n")
+			for i, pr := range s.TopProcs {
+				if i >= 8 {
+					break
+				}
+				fmt.Fprintf(&b, "  - PID=%s CPU=%.1f%% MEM=%.1f%% %s | %s\n", pr.PID, pr.CPU, pr.Mem, pr.Comm, pr.Args)
+			}
 		}
 		if len(s.SuspectProcs) > 0 {
-			b.WriteString("Suspect Processes:\n")
+			b.WriteString("\n【命中特征的可疑进程】\n")
 			for i, p := range s.SuspectProcs {
 				if i >= 10 {
 					break
@@ -493,24 +531,15 @@ func FormatProbeSummary(rep *AuditReport) string {
 				fmt.Fprintf(&b, "  - %s\n", p)
 			}
 		}
-		if len(s.NATSampleLines) > 0 {
-			b.WriteString("NAT Samples:\n")
-			for i, l := range s.NATSampleLines {
-				if i >= 6 {
-					break
-				}
-				fmt.Fprintf(&b, "  - %s\n", l)
-			}
-		}
 	}
 	if len(rep.Findings) > 0 {
-		b.WriteString("Findings:\n")
+		b.WriteString("\n【命中规则明细】\n")
 		for _, f := range rep.Findings {
 			tag := ""
 			if f.Exempted {
-				tag = " [EXEMPTED]"
+				tag = " [已豁免]"
 			}
-			fmt.Fprintf(&b, "  - [%s/%s +%d]%s %s | %s\n", f.Severity, f.RuleID, f.Score, tag, f.Title, f.Evidence)
+			fmt.Fprintf(&b, "  - [%s/%s +%d分]%s %s | 证据：%s\n", severityLabelZH(f.Severity), f.RuleID, f.Score, tag, f.Title, f.Evidence)
 		}
 	}
 	return clipRunes(b.String(), 8000)

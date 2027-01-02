@@ -8,11 +8,12 @@ import (
 )
 
 const (
-	prefixSummary     = "sum:"
-	prefixReport      = "report:"
-	prefixWhitelist   = "wl:"
-	prefixCooldown    = "cooldown:alert:"
-	prefixJobState    = "job_state:"
+	prefixSummary        = "sum:"
+	prefixReport         = "report:"
+	prefixWhitelist      = "wl:"
+	prefixCooldown       = "cooldown:alert:"
+	prefixJobState       = "job_state:"
+	prefixDeepForensics  = "deep:"
 	keyFleetStats        = "stats:latest"
 	keyRecentIncidents   = "incidents:recent"
 	keySchemaVersion     = "meta:schema_version"
@@ -175,6 +176,7 @@ func DeleteServiceRecords(serviceID string) {
 	_ = host.KVDelete(prefixReport + serviceID)
 	_ = host.KVDelete(prefixWhitelist + serviceID)
 	_ = host.KVDelete(prefixCooldown + serviceID)
+	_ = host.KVDelete(prefixDeepForensics + serviceID)
 }
 
 // Whitelist storage
@@ -326,7 +328,7 @@ func ClearAllAlertCooldowns() error {
 // cooldowns, stats, and recent incidents while preserving whitelists (wl:*).
 func PurgeCachedReportsAndCooldowns() (int, error) {
 	purged := 0
-	for _, pfx := range []string{prefixSummary, prefixReport, prefixCooldown} {
+	for _, pfx := range []string{prefixSummary, prefixReport, prefixCooldown, prefixDeepForensics} {
 		keys, err := kvListAllKeys(pfx)
 		if err != nil {
 			return purged, err
@@ -370,4 +372,57 @@ func EnsureV102Migration() (int, error) {
 		return purged, err
 	}
 	return purged, nil
+}
+
+// SaveDeepForensics persists on-demand live QGA forensic evidence for 24 hours.
+func SaveDeepForensics(rec *DeepForensicsRecord) error {
+	if rec == nil || rec.ServiceID == "" {
+		return nil
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if len(b) > maxReportBytes {
+		slim := *rec
+		slim.Sections = make([]DeepForensicsSection, len(rec.Sections))
+		perSec := 8000
+		if len(rec.Sections) > 0 {
+			perSec = (maxReportBytes - 4096) / len(rec.Sections)
+			if perSec < 2000 {
+				perSec = 2000
+			}
+			if perSec > 12000 {
+				perSec = 12000
+			}
+		}
+		for i, s := range rec.Sections {
+			slim.Sections[i] = DeepForensicsSection{
+				Key:     s.Key,
+				Title:   s.Title,
+				Content: clipRunes(s.Content, perSec),
+			}
+		}
+		b, err = json.Marshal(&slim)
+		if err != nil {
+			return err
+		}
+	}
+	return host.KVSetTTL(prefixDeepForensics+rec.ServiceID, string(b), 86400)
+}
+
+func LoadDeepForensics(serviceID string) (*DeepForensicsRecord, bool, error) {
+	var rec DeepForensicsRecord
+	ok, err := kvGetJSON(prefixDeepForensics+serviceID, &rec)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	return &rec, true, nil
+}
+
+func DeleteDeepForensics(serviceID string) {
+	if serviceID == "" {
+		return
+	}
+	_ = host.KVDelete(prefixDeepForensics + serviceID)
 }

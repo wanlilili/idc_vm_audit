@@ -1813,6 +1813,191 @@ func TestSmartQGAErrorClassificationAndLifecycleEvents(t *testing.T) {
 	}
 }
 
+func TestPlainExplanationCustomerNoticeAndNATTranslation(t *testing.T) {
+	// Exact production sample: 6 (VMID=200, Node=hknode1, IP=143.246.54.101)
+	rawNAT := []string{
+		"meta nfproto ipv4 fib daddr type local tcp dport 33222 dnat ip to 10.10.2.173:33222",
+		"ip daddr != 127.0.0.0/8 fib daddr type local tcp dport 33222 dnat ip to 10.10.2.173:33222",
+		"meta nfproto ipv4 fib daddr type local tcp dport 63241 dnat ip to 10.10.2.173:22",
+		"ip daddr != 127.0.0.0/8 fib daddr type local tcp dport 63241 dnat ip to 10.10.2.173:22",
+		"meta nfproto ipv4 fib daddr type local udp dport 33223 dnat ip to 10.10.2.173:33223",
+		"ip daddr != 127.0.0.0/8 fib daddr type local udp dport 33223 dnat ip to 10.10.2.173:33223",
+	}
+	decoded := DecodeUniqueNATRules(rawNAT, 10)
+	if len(decoded) != 3 {
+		t.Fatalf("expected 6 hairpin-paired nftables lines deduplicated to 3, got %d: %+v", len(decoded), decoded)
+	}
+	if !strings.Contains(decoded[1], "63241") || !strings.Contains(decoded[1], "10.10.2.173:22") || !strings.Contains(decoded[1], "SSH远程登录") {
+		t.Fatalf("unexpected decoded SSH NAT line: %q", decoded[1])
+	}
+
+	// Verify iptables format too.
+	iptLine := HumanizeNATRule("-A PREROUTING -p tcp --dport 2201 -j DNAT --to-destination 10.0.3.10:22")
+	if !strings.Contains(iptLine, "2201") || !strings.Contains(iptLine, "10.0.3.10:22") || !strings.Contains(iptLine, "SSH远程登录") {
+		t.Fatalf("unexpected iptables NAT translation: %q", iptLine)
+	}
+
+	rep := &AuditReport{
+		AuditSummary: AuditSummary{
+			ServiceID: "svc-200", Hostname: "6", VMID: 200, NodeName: "hknode1",
+			IPv4: "143.246.54.101", RiskScore: 100, Severity: SevCritical, QGAStatus: "ok",
+			ScannedAt: "2027-01-02T04:08:06Z",
+		},
+		RRD: RRDStats{Samples: 59, AvgCPUPct: 8.1, MaxCPUPct: 9.1, AvgNetOutMbps: 0.1, MaxNetOutMbps: 0.1, AvgDiskIOMbps: 0.0, MaxDiskIOMbps: 0.2},
+		ProbeSnapshot: &GuestProbeSnapshot{
+			Uname: "Linux 5.15.0-208-generic x86_64", CPUCores: 1, ProcCount: 239,
+			Load1: 0.18, Load5: 0.14, Load15: 0.10, DetectVirt: "kvm", HasDevKVM: true, IPForward: true,
+			GuestRootfsCounts:   map[string]int{"/var/lib/incus/containers": 5},
+			ChildPIDNSCount:     5,
+			ChildPIDNSInitProcs: []NSGuestProc{{PID: "1001", NS: "ns1", Comm: "init"}, {PID: "1002", NS: "ns1", Comm: "sshd"}},
+			DNATCount:           44, DNATSSHCount: 10,
+			NATSampleLines: rawNAT,
+			TopProcs:       []ProcSample{{PID: "900", CPU: 2.3, Mem: 4.1, Comm: "incusd", Args: "/usr/libexec/incus/incusd"}},
+		},
+		Findings: []AuditFinding{
+			{RuleID: "RESELL_PANEL_DETECTED", Category: CatNestedVirt, Severity: SevCritical, Score: 95, Title: "检测到二次虚拟化/开小鸡售卖面板或客机目录", Evidence: "客机目录: /var/lib/incus/containers=5"},
+			{RuleID: "CONTAINER_NAT_RESELLING", Category: CatNestedVirt, Severity: SevCritical, Score: 85, Title: "检测到多个独立 init/sshd 容器命名空间（疑似批量切分小鸡）", Evidence: "子 PID 命名空间=5"},
+		},
+	}
+
+	headline, bullets, hint := ExplainReportPlainly(rep)
+	if !strings.Contains(headline, "Incus") || !strings.Contains(headline, "5 台") || !strings.Contains(headline, "44 条") {
+		t.Fatalf("unexpected plain headline: %q", headline)
+	}
+	if len(bullets) < 5 || !strings.Contains(hint, "查小鸡/容器/虚拟机清单") {
+		t.Fatalf("expected detailed bullets and verify hint, bullets=%+v hint=%q", bullets, hint)
+	}
+
+	notice := FormatCustomerNotice(rep)
+	for _, want := range []string{"Incus", "5", "63241", "10.10.2.173:22", "143.246.54.101"} {
+		if !strings.Contains(notice, want) {
+			t.Fatalf("customer notice missing %q: %s", want, notice)
+		}
+	}
+	for _, jargon := range []string{"child_pid_ns", "meta nfproto", "conntrack"} {
+		if strings.Contains(notice, jargon) {
+			t.Fatalf("customer notice leaked kernel jargon %q: %s", jargon, notice)
+		}
+	}
+
+	summary := FormatProbeSummary(rep)
+	for _, want := range []string{"【实例概览】", "【NAT 端口转发解读与抽样】", "【高占用/主要进程快照（Top 8）】", "incusd", "SSH远程登录"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("technical summary missing %q: %s", want, summary)
+		}
+	}
+}
+
+func TestLiveDeepForensicsScriptsAndUIActions(t *testing.T) {
+	// 1. Validate all 5 deep forensics scripts: pure LF, < 7500 bytes, POSIX sh -n.
+	shPath := findWorkingSh()
+	for _, scope := range []string{"all", "procs", "virt", "net", "persist"} {
+		script := BuildDeepForensicsScript(scope)
+		if strings.Contains(script, "\r") {
+			t.Fatalf("deep script (%s) contains CR", scope)
+		}
+		if len(script) == 0 || len(script) >= 7500 {
+			t.Fatalf("deep script (%s) length out of bounds: %d", scope, len(script))
+		}
+		if shPath != "" {
+			cmd := exec.Command(shPath, "-n")
+			cmd.Stdin = strings.NewReader(script)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("deep script (%s) failed sh -n: %v\n%s", scope, err, string(out))
+			}
+		}
+	}
+
+	// 2. Wire deep_inspect on admin_page, admin_service_panel, and POST forensics API.
+	fh := withFakeHost(t)
+	svc := sampleService("svc-deep", "vm-incus")
+	svc.VMID = 200
+	fh.services[svc.ID] = svc
+	cfgMap := map[string]string{"alert_channel": "off"}
+	deepStdout := `===DEEP:PROCS===
+PID PPID USER %CPU %MEM ELAPSED COMMAND COMMAND
+900 1 root 2.5 5.0 12:00 incusd /usr/libexec/incus/incusd
+===DEEP:VIRT===
+[incus list -f compact]
+NAME   STATE   IPV4
+c1     RUNNING 10.10.2.173
+===DEEP:NET===
+meta nfproto ipv4 fib daddr type local tcp dport 63241 dnat ip to 10.10.2.173:22
+ip daddr != 127.0.0.0/8 fib daddr type local tcp dport 63241 dnat ip to 10.10.2.173:22
+===DEEP:PERSIST===
+root pts/0 198.51.100.5
+===DEEP:END===`
+	fh.guestOut[svc.ID] = GuestExecReply{Exited: true, Stdout: deepStdout}
+
+	// Scan once so TopProcs & CustomerNotice & PlainExplanation are populated.
+	_, _, err := ScanSingleService(svc, nil, parseSettings(cfgMap), "manual")
+	if err != nil {
+		t.Fatalf("scan_one failed: %v", err)
+	}
+
+	// admin_page deep_inspect
+	pgResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Config: cfgMap, Action: "deep_inspect",
+		Input: map[string]string{"service_id": svc.ID, "scope": "all", "tab": "risks"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if pgResp.Error != "" || pgResp.Notice == nil || !strings.Contains(pgResp.Audit, "deep_inspect") {
+		t.Fatalf("admin_page deep_inspect failed: %+v", pgResp)
+	}
+	foundNoticeCode, foundNATCode, foundVirtCode := false, false, false
+	for _, b := range pgResp.Blocks {
+		if b.Type == "code" && b.Code != nil {
+			if strings.HasPrefix(b.Code.Filename, "notice-") {
+				foundNoticeCode = true
+			}
+			if strings.HasPrefix(b.Code.Filename, "nat-decoded-") {
+				foundNATCode = true
+			}
+			if strings.HasPrefix(b.Code.Filename, "deep-virt-") {
+				foundVirtCode = true
+			}
+		}
+	}
+	if !foundNoticeCode || !foundNATCode || !foundVirtCode {
+		t.Fatalf("expected notice/nat-decoded/deep-virt blocks on admin_page, got notice=%v nat=%v virt=%v",
+			foundNoticeCode, foundNATCode, foundVirtCode)
+	}
+
+	// admin_service_panel deep_inspect
+	spResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminServicePanel, Config: cfgMap, Service: svc, Action: "deep_inspect",
+		Input: map[string]string{"scope": "virt"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if spResp.Error != "" || spResp.Notice == nil {
+		t.Fatalf("service_panel deep_inspect failed: %+v", spResp)
+	}
+
+	// POST forensics API
+	apiResp := handle(&sdk.Request{
+		Kind: sdk.KindAPI, Endpoint: "forensics", Config: cfgMap,
+		Input: map[string]string{"service_id": svc.ID, "scope": "all"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	if apiResp.StatusCode != 200 || apiResp.Data["forensics"] == nil {
+		t.Fatalf("unexpected forensics API response: %+v", apiResp)
+	}
+
+	// Reinstall / terminate cleans up deep:<sid>.
+	handle(&sdk.Request{Kind: sdk.KindEvent, Config: cfgMap, Service: svc, Event: &sdk.Event{Name: sdk.EventServiceReinstalled}})
+	if _, ok, _ := LoadDeepForensics(svc.ID); ok {
+		t.Fatalf("expected deep forensics cleared on service.reinstalled")
+	}
+
+	// Stopped VM refusal returns clear Chinese error.
+	stopped := sampleService("svc-stopped", "vm-off")
+	stopped.PowerState = "stopped"
+	fh.services[stopped.ID] = stopped
+	if _, ferr := RunDeepForensics(stopped, nil, parseSettings(cfgMap), "all", "staff:admin"); ferr == nil || !strings.Contains(ferr.Error(), "关机") {
+		t.Fatalf("expected clear stopped refusal, got %v", ferr)
+	}
+}
+
 func inspectWasmSections(wasm []byte) (importMods []string, exports map[string]bool, err error) {
 	exports = map[string]bool{}
 	pos := 8
