@@ -1827,13 +1827,13 @@ func TestPlainExplanationCustomerNoticeAndNATTranslation(t *testing.T) {
 	if len(decoded) != 3 {
 		t.Fatalf("expected 6 hairpin-paired nftables lines deduplicated to 3, got %d: %+v", len(decoded), decoded)
 	}
-	if !strings.Contains(decoded[1], "63241") || !strings.Contains(decoded[1], "10.10.2.173:22") || !strings.Contains(decoded[1], "SSH远程登录") {
+	if !strings.Contains(decoded[1], "63241") || !strings.Contains(decoded[1], "10.10.2.173:22") || !strings.Contains(decoded[1], "(SSH)") {
 		t.Fatalf("unexpected decoded SSH NAT line: %q", decoded[1])
 	}
 
 	// Verify iptables format too.
 	iptLine := HumanizeNATRule("-A PREROUTING -p tcp --dport 2201 -j DNAT --to-destination 10.0.3.10:22")
-	if !strings.Contains(iptLine, "2201") || !strings.Contains(iptLine, "10.0.3.10:22") || !strings.Contains(iptLine, "SSH远程登录") {
+	if !strings.Contains(iptLine, "2201") || !strings.Contains(iptLine, "10.0.3.10:22") || !strings.Contains(iptLine, "(SSH)") {
 		t.Fatalf("unexpected iptables NAT translation: %q", iptLine)
 	}
 
@@ -1864,8 +1864,8 @@ func TestPlainExplanationCustomerNoticeAndNATTranslation(t *testing.T) {
 	if !strings.Contains(headline, "Incus") || !strings.Contains(headline, "5 台") || !strings.Contains(headline, "44 条") {
 		t.Fatalf("unexpected plain headline: %q", headline)
 	}
-	if len(bullets) < 5 || !strings.Contains(hint, "查小鸡/容器/虚拟机清单") {
-		t.Fatalf("expected detailed bullets and verify hint, bullets=%+v hint=%q", bullets, hint)
+	if len(bullets) < 5 || !strings.Contains(hint, "查容器/虚拟化") {
+		t.Fatalf("expected concise bullets and verify hint, bullets=%+v hint=%q", bullets, hint)
 	}
 
 	notice := FormatCustomerNotice(rep)
@@ -1880,10 +1880,54 @@ func TestPlainExplanationCustomerNoticeAndNATTranslation(t *testing.T) {
 		}
 	}
 
+	// Anti-AI-cliche guard: forbid robotic boilerplate and decorative arrows.
+	allCopy := headline + "\n" + strings.Join(bullets, "\n") + "\n" + hint + "\n" + notice
+	for _, banned := range []string{
+		"高度确认（非误报）",
+		"系统在客机硬盘上发现了",
+		"──转发至──▶",
+		"100% 复核",
+		"典型的「NAT 开小鸡」架构",
+		"感谢您的理解与配合",
+	} {
+		if strings.Contains(allCopy, banned) {
+			t.Fatalf("AI cliché %q leaked into copy:\n%s", banned, allCopy)
+		}
+	}
+
 	summary := FormatProbeSummary(rep)
-	for _, want := range []string{"【实例概览】", "【NAT 端口转发解读与抽样】", "【高占用/主要进程快照（Top 8）】", "incusd", "SSH远程登录"} {
+	for _, want := range []string{"【实例概览】", "【NAT 端口转发抽样】", "【主要进程快照（Top 8）】", "incusd", "(SSH)"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("technical summary missing %q: %s", want, summary)
+		}
+	}
+
+	// Dynamic render-time refresh: stale cached CustomerNotice/ProbeSummary must NOT leak into UI!
+	fh := withFakeHost(t)
+	svc := sampleService("svc-200", "6")
+	svc.VMID = 200
+	fh.services[svc.ID] = svc
+	stale := *rep
+	stale.FindingCount = 2
+	stale.CustomerNotice = "OLD_AI_NOTICE 感谢您的理解与配合"
+	stale.ProbeSummary = "OLD_AI_SUMMARY ──转发至──▶"
+	if err := SaveReport(&stale); err != nil {
+		t.Fatalf("save stale report: %v", err)
+	}
+	pg := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Config: map[string]string{"alert_channel": "off"}, Action: "inspect",
+		Input: map[string]string{"service_id": svc.ID, "tab": "risks"},
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	sp := handle(&sdk.Request{
+		Kind: sdk.KindAdminServicePanel, Config: map[string]string{"alert_channel": "off"}, Service: svc,
+		Actor: sdk.Actor{Type: "staff", ID: "admin-1", Email: "admin@example.com"},
+	})
+	for label, resp := range map[string]*sdk.Response{"admin_page": pg, "service_panel": sp} {
+		for _, b := range resp.Blocks {
+			if b.Type == "code" && b.Code != nil && (strings.Contains(b.Code.Code, "OLD_AI_NOTICE") || strings.Contains(b.Code.Code, "OLD_AI_SUMMARY")) {
+				t.Fatalf("%s rendered stale cached copy instead of refreshing dynamically: %s", label, b.Code.Code)
+			}
 		}
 	}
 }
@@ -2322,7 +2366,7 @@ func TestPVE9WideCharGuardMojibakeForkproxyAndIncuDal(t *testing.T) {
 		t.Fatalf("PROCS token translation failed:\n%s", procsContent)
 	}
 	virtContent := rec.Sections[1].Content
-	for _, want := range []string{"NAME │ STATE │ IPV4", "[子命名空间客机直读（不可伪造）]", "共发现 5 个独立子 PID 命名空间（显示前 5 个）：", "小鸡/容器 #1 | 命名空间=pid:[4026532380] | 进程数=13", "目录 /var/lib/incus/containers:"} {
+	for _, want := range []string{"NAME │ STATE │ IPV4", "[子 PID 命名空间进程]", "共发现 5 个独立子 PID 命名空间（显示前 5 个）：", "容器 #1 | pid:[4026532380] | 进程数 13", "目录 /var/lib/incus/containers:"} {
 		if !strings.Contains(virtContent, want) {
 			t.Fatalf("VIRT translation/mojibake fix missing %q:\n%s", want, virtContent)
 		}
@@ -2333,7 +2377,7 @@ func TestPVE9WideCharGuardMojibakeForkproxyAndIncuDal(t *testing.T) {
 	if len(rec.NATDecoded) != 2 {
 		t.Fatalf("expected 2 deduplicated NAT rules (forkproxy+nft merged), got %d: %v", len(rec.NATDecoded), rec.NATDecoded)
 	}
-	if !strings.Contains(rec.NATDecoded[0], "TCP 63241") || !strings.Contains(rec.NATDecoded[0], "[子机SSH远程登录]") {
+	if !strings.Contains(rec.NATDecoded[0], "TCP 63241") || !strings.Contains(rec.NATDecoded[0], "(SSH)") {
 		t.Fatalf("unexpected decoded forkproxy rule: %v", rec.NATDecoded)
 	}
 

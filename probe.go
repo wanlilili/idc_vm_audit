@@ -485,11 +485,11 @@ func FormatProbeSummary(rep *AuditReport) string {
 			fmt.Fprintf(&b, "管理面板标记：%s\n", strings.Join(s.PanelMarkers, ", "))
 		}
 		if len(s.NATSampleLines) > 0 {
-			b.WriteString("\n【NAT 端口转发解读与抽样】\n")
+			b.WriteString("\n【NAT 端口转发抽样】\n")
 			decoded := DecodeUniqueNATRules(s.NATSampleLines, 8)
 			if len(decoded) > 0 {
 				for _, d := range decoded {
-					fmt.Fprintf(&b, "  • %s\n", d)
+					fmt.Fprintf(&b, "  - %s\n", d)
 				}
 			}
 			b.WriteString("  原始规则抽样：\n")
@@ -501,7 +501,7 @@ func FormatProbeSummary(rep *AuditReport) string {
 			}
 		}
 		if len(s.TopProcs) > 0 {
-			b.WriteString("\n【高占用/主要进程快照（Top 8）】\n")
+			b.WriteString("\n【主要进程快照（Top 8）】\n")
 			for i, pr := range s.TopProcs {
 				if i >= 8 {
 					break
@@ -510,7 +510,7 @@ func FormatProbeSummary(rep *AuditReport) string {
 			}
 		}
 		if len(s.SuspectProcs) > 0 {
-			b.WriteString("\n【命中特征的可疑进程】\n")
+			b.WriteString("\n【可疑进程】\n")
 			for i, p := range s.SuspectProcs {
 				if i >= 10 {
 					break

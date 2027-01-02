@@ -530,12 +530,12 @@ func buildInspectDetailBlocks(serviceID, activeTab string, deepDiag *DeepForensi
 		explainText += "\n\n" + strings.Join(bullets, "\n")
 	}
 	if verifyHint != "" {
-		explainText += "\n\n复核建议：" + verifyHint
+		explainText += "\n\n" + verifyHint
 	}
 	out = append(out, sdk.Block{
 		Type:  "callout",
 		Tone:  severityTone(rep.Severity),
-		Title: "白话审计解读与复核指南",
+		Title: "审计结论",
 		Text:  explainText,
 	})
 
@@ -614,11 +614,11 @@ func buildInspectDetailBlocks(serviceID, activeTab string, deepDiag *DeepForensi
 	out = append(out, sdk.Block{
 		Type: "actions",
 		Buttons: []sdk.Button{
-			{Label: "🔍 一键全套深入取证", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "all", "tab": activeTab}, Style: "primary"},
-			{Label: "📦 查小鸡/容器/虚拟机清单", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "virt", "tab": activeTab}, Style: "secondary"},
-			{Label: "📋 查完整进程与进程树", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "procs", "tab": activeTab}, Style: "secondary"},
-			{Label: "🌐 查监听端口与NAT全表", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "net", "tab": activeTab}, Style: "secondary"},
-			{Label: "🔐 查服务·定时任务·登录记录", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "persist", "tab": activeTab}, Style: "secondary"},
+			{Label: "全量深入取证", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "all", "tab": activeTab}, Style: "primary"},
+			{Label: "查容器/虚拟化", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "virt", "tab": activeTab}, Style: "secondary"},
+			{Label: "查进程树", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "procs", "tab": activeTab}, Style: "secondary"},
+			{Label: "查端口/NAT", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "net", "tab": activeTab}, Style: "secondary"},
+			{Label: "查服务/计划任务/登录", Action: "deep_inspect", Values: map[string]string{"service_id": serviceID, "inspect_id": serviceID, "scope": "persist", "tab": activeTab}, Style: "secondary"},
 		},
 	})
 
@@ -656,33 +656,37 @@ func buildInspectDetailBlocks(serviceID, activeTab string, deepDiag *DeepForensi
 		})
 	}
 
-	noticeText := rep.CustomerNotice
+	noticeText := FormatCustomerNotice(rep)
 	if noticeText == "" {
-		noticeText = FormatCustomerNotice(rep)
+		noticeText = rep.CustomerNotice
 	}
 	if noticeText != "" {
 		out = append(out, sdk.Block{
 			Type: "code",
 			Code: &sdk.CodeBlockSpec{
-				Title:     "可直接发给客户的违规告知单（通俗工单版）",
+				Title:     "客户工单通知模板",
 				Filename:  fmt.Sprintf("notice-%s.txt", rep.Hostname),
 				Language:  "text",
 				Code:      noticeText,
-				CopyLabel: "复制客户告知单",
+				CopyLabel: "复制工单内容",
 				MaxLines:  14,
 			},
 		})
 	}
 
-	if rep.ProbeSummary != "" {
+	summaryText := rep.ProbeSummary
+	if rep.ProbeSnapshot != nil {
+		summaryText = FormatProbeSummary(rep)
+	}
+	if summaryText != "" {
 		out = append(out, sdk.Block{
 			Type: "code",
 			Code: &sdk.CodeBlockSpec{
-				Title:     "管理员技术取证报告（中文注释版）",
+				Title:     "技术取证原始摘要",
 				Filename:  fmt.Sprintf("audit-%s.txt", rep.Hostname),
 				Language:  "text",
-				Code:      rep.ProbeSummary,
-				CopyLabel: "复制技术报告",
+				Code:      summaryText,
+				CopyLabel: "复制取证摘要",
 				MaxLines:  20,
 			},
 		})
@@ -1283,7 +1287,7 @@ func buildDeepForensicsBlocks(deep *DeepForensicsRecord, serviceID, activeTab st
 		blocks = append(blocks, sdk.Block{
 			Type: "code",
 			Code: &sdk.CodeBlockSpec{
-				Title:     fmt.Sprintf("自动翻译：去重后的端口转发映射（共 %d 条）", len(deep.NATDecoded)),
+				Title:     fmt.Sprintf("端口转发映射（去重 %d 条）", len(deep.NATDecoded)),
 				Filename:  fmt.Sprintf("nat-decoded-%s.txt", deep.Hostname),
 				Language:  "text",
 				Code:      strings.Join(deep.NATDecoded, "\n"),

@@ -161,7 +161,7 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 		blocks = append(blocks, sdk.Block{
 			Type:  "callout",
 			Tone:  severityTone(rep.Severity),
-			Title: "白话审计解读",
+			Title: "审计结论",
 			Text:  explainText,
 		})
 		items := []sdk.KV{
@@ -202,34 +202,40 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 		}
 
 		if rep.FindingCount > 0 {
-			noticeText := rep.CustomerNotice
+			noticeText := FormatCustomerNotice(rep)
 			if noticeText == "" {
-				noticeText = FormatCustomerNotice(rep)
+				noticeText = rep.CustomerNotice
 			}
 			blocks = append(blocks, sdk.Block{
 				Type: "code",
 				Code: &sdk.CodeBlockSpec{
-					Title:     "客户违规告知单（通俗工单版）",
+					Title:     "客户工单通知模板",
 					Filename:  fmt.Sprintf("notice-%s.txt", svc.Hostname),
 					Language:  "text",
 					Code:      noticeText,
-					CopyLabel: "复制告知单",
+					CopyLabel: "复制工单内容",
 					MaxLines:  12,
 				},
 			})
 		}
-		if rep.FindingCount > 0 && rep.ProbeSummary != "" {
-			blocks = append(blocks, sdk.Block{
-				Type: "code",
-				Code: &sdk.CodeBlockSpec{
-					Title:     "技术取证报告（中文注释版）",
-					Filename:  fmt.Sprintf("audit-%s.txt", svc.Hostname),
-					Language:  "text",
-					Code:      rep.ProbeSummary,
-					CopyLabel: "复制技术报告",
-					MaxLines:  14,
-				},
-			})
+		if rep.FindingCount > 0 {
+			summaryText := rep.ProbeSummary
+			if rep.ProbeSnapshot != nil {
+				summaryText = FormatProbeSummary(rep)
+			}
+			if summaryText != "" {
+				blocks = append(blocks, sdk.Block{
+					Type: "code",
+					Code: &sdk.CodeBlockSpec{
+						Title:     "技术取证原始摘要",
+						Filename:  fmt.Sprintf("audit-%s.txt", svc.Hostname),
+						Language:  "text",
+						Code:      summaryText,
+						CopyLabel: "复制取证摘要",
+						MaxLines:  14,
+					},
+				})
+			}
 		}
 	}
 
@@ -242,11 +248,11 @@ func handleAdminServicePanel(req *sdk.Request, cfg Settings) *sdk.Response {
 	}
 
 	btns := []sdk.Button{
-		{Label: "立即深度审计", Action: "scan_one", Style: "primary"},
-		{Label: "🔍 全套深入取证", Action: "deep_inspect", Values: map[string]string{"scope": "all"}, Style: "secondary"},
-		{Label: "📦 查小鸡/容器", Action: "deep_inspect", Values: map[string]string{"scope": "virt"}, Style: "secondary"},
-		{Label: "📋 查进程树", Action: "deep_inspect", Values: map[string]string{"scope": "procs"}, Style: "secondary"},
-		{Label: "🌐 查端口/NAT", Action: "deep_inspect", Values: map[string]string{"scope": "net"}, Style: "secondary"},
+		{Label: "立即审计", Action: "scan_one", Style: "primary"},
+		{Label: "深入取证", Action: "deep_inspect", Values: map[string]string{"scope": "all"}, Style: "secondary"},
+		{Label: "查容器/虚拟化", Action: "deep_inspect", Values: map[string]string{"scope": "virt"}, Style: "secondary"},
+		{Label: "查进程树", Action: "deep_inspect", Values: map[string]string{"scope": "procs"}, Style: "secondary"},
+		{Label: "查端口/NAT", Action: "deep_inspect", Values: map[string]string{"scope": "net"}, Style: "secondary"},
 	}
 	if wl != nil {
 		btns = append(btns, sdk.Button{

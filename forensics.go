@@ -286,7 +286,7 @@ func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope strin
 		diag.MotherNodeReachable = true
 		diag.ShortNotice = "母鸡 API 在线，但当前 PVE Token 缺少 QGA 执行权限（VM.GuestAgent.Unrestricted）。"
 		diag.Title = "PVE API Token 权限不足（母鸡反向 Agent 在线）"
-		diag.Detail = "✅ 母鸡反向 Agent / PVE API 通信正常，但 Proxmox 拒绝了 guest-exec 调用。\n请检查母鸡对应 API Token 是否已授予 VM.GuestAgent.Unrestricted（以及 VM.Monitor/VM.Audit）。"
+		diag.Detail = "母鸡反向 Agent / PVE API 通信正常，但 Proxmox 拒绝了 guest-exec 调用。\n请检查母鸡对应 API Token 是否已授予 VM.GuestAgent.Unrestricted（以及 VM.Monitor/VM.Audit）。"
 
 	case strings.Contains(low, "has been disabled") || strings.Contains(low, "exec disabled") ||
 		(strings.Contains(low, "guest-exec") && strings.Contains(low, "disabled")):
@@ -295,7 +295,7 @@ func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope strin
 		diag.SuspectedEvasion = true
 		diag.ShortNotice = fmt.Sprintf("母鸡在线，但 %s 客机内 qemu-ga 已显式禁用 guest-exec（疑似规避审计）。", vmLabel)
 		diag.Title = "客机内部 qemu-ga 已禁用 guest-exec（疑似规避审计）"
-		diag.Detail = "✅ 母鸡反向 Agent / PVE API 通信正常；但客机内部 qemu-guest-agent 通过 --block-rpcs=guest-exec 屏蔽了只读取证命令。\n这本身属于高风险对抗信号，建议结合下方已固化的巡检证据及母鸡监控直接核查处置。"
+		diag.Detail = "母鸡反向 Agent / PVE API 通信正常，客机内部 qemu-guest-agent 通过 --block-rpcs=guest-exec 屏蔽了只读取证命令。\n建议结合下方已固化的巡检记录及母鸡监控直接核查处置。"
 
 	case (strings.Contains(low, "guest-exec") && strings.Contains(low, "timeout")) ||
 		(strings.Contains(low, "qmp command 'guest-") && strings.Contains(low, "timeout")) ||
@@ -308,9 +308,9 @@ func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope strin
 		diag.ShortNotice = fmt.Sprintf("母鸡反向 Agent 在线，但客机 %s 内部 qemu-ga 响应超时（已保留上次巡检证据）。", vmLabel)
 		diag.Title = "母鸡反向 Agent 正常，客机内部 qemu-ga 响应超时"
 		diag.Detail = fmt.Sprintf(
-			"✅ 母鸡反向 Agent / PVE API 通信正常（proxmox: 500 ... 由母鸡 PVE 返回，并非母鸡掉线）；阻塞点在母鸡 QEMU 与客机 VM %d 内部 qemu-ga 串口之间。\n"+
-				"常见原因：单核客机负载打满、容器密集运行导致 virtio-serial 队列拥堵，或上一条 QGA 指令尚未释放。\n"+
-				"建议：等待 5–10 秒后先点单个轻量模块（如「📦 查小鸡/容器」或「📋 查进程树」）；若持续超时，可在母鸡终端执行 `qm guest cmd %d ping` 复核。下方已保留上次成功抓取的巡检证据。",
+			"母鸡反向 Agent / PVE API 通信正常，阻塞点在母鸡 QEMU 与客机 VM %d 内部 qemu-ga 串口之间。\n"+
+				"常见原因：单核客机负载偏高、容器密集运行导致 virtio-serial 拥堵，或上一条 QGA 指令尚未释放。\n"+
+				"可等待 5-10 秒后先点单个轻量模块（如「查容器/虚拟化」或「查进程树」）；若持续超时，在母鸡执行 `qm guest cmd %d ping` 复核。下方保留了上次巡检记录。",
 			vmid, vmid,
 		)
 
@@ -322,22 +322,22 @@ func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope strin
 		diag.Kind = "guest_qga_not_running"
 		diag.MotherNodeReachable = true
 		base := fmt.Sprintf(
-			"✅ 母鸡反向 Agent / PVE API 通信正常（proxmox: 500 ... 由母鸡 PVE 返回）；这里的 guest agent 指的是客机 %s（VM %d）操作系统内部的 qemu-ga，不是母鸡反向 idc-agent。\n"+
-				"母鸡当前探测不到客机内的 qemu-ga 串口响应：可能是客户在虚拟机内执行了 systemctl stop qemu-guest-agent，或客机单核负载过高导致 qemu-ga 暂未响应 QMP。",
+			"母鸡反向 Agent / PVE API 通信正常；这里的 guest agent 指客机 %s（VM %d）内部 qemu-ga，不是母鸡反向 idc-agent。\n"+
+				"母鸡探测不到客机内的 qemu-ga 响应，可能是客户停掉了 qemu-guest-agent，或客机单核卡死导致未响应 QMP。",
 			vmLabel, vmid,
 		)
 		if prev != nil && prev.QGAStatus == "ok" && prev.RiskScore >= 60 {
 			diag.SuspectedEvasion = true
-			diag.ShortNotice = fmt.Sprintf("母鸡在线，但高危实例 %s 客机内 qemu-ga 已停止/失联（此前为在线，高度疑似规避审计）。", vmLabel)
-			diag.Title = "母鸡在线，但高危客机内部 qemu-ga 已停止/失联（疑似规避审计）"
+			diag.ShortNotice = fmt.Sprintf("母鸡在线，高危实例 %s 客机内 qemu-ga 已停止/失联（此前在线，疑似规避审计）。", vmLabel)
+			diag.Title = "母鸡在线，高危客机内部 qemu-ga 已停止/失联（疑似规避审计）"
 			diag.Detail = base + fmt.Sprintf(
-				"\n⚠️ 重点异常：该实例上次巡检时 QGA 状态为「在线」且已命中高风险（%d 分 · %s）。高危机器事后停掉 qemu-ga 本身属于强规避佐证；下方已固化的巡检铁证仍然有效，可直接用于工单核查或断电止损。",
+				"\n该实例上次巡检时 QGA 在线且已命中高风险（%d 分 · %s）。高危机器事后停掉 qemu-ga 属异常信号；下方保留的上次取证记录仍可直接用于核查。",
 				prev.RiskScore, severityLabelZH(prev.Severity),
 			)
 		} else {
 			diag.ShortNotice = fmt.Sprintf("母鸡反向 Agent 在线，但客机 %s 内部 qemu-ga 当前未运行/未响应。", vmLabel)
 			diag.Title = "母鸡反向 Agent 正常，客机内部 qemu-ga 未运行/未响应"
-			diag.Detail = base + fmt.Sprintf("\n可在母鸡终端执行 `qm guest cmd %d ping` 验证客机内 QGA 状态；下方已保留上次巡检结果。", vmid)
+			diag.Detail = base + fmt.Sprintf("\n可在母鸡执行 `qm guest cmd %d ping` 核对客机 QGA 状态；下方保留了上次巡检记录。", vmid)
 		}
 
 	default:
@@ -353,13 +353,13 @@ func DiagnoseDeepForensicsError(svc *sdk.Service, prev *AuditReport, scope strin
 func deepSectionTitle(key string) string {
 	switch key {
 	case "PROCS":
-		return "📋 实时进程、进程树与真实路径 (/proc/*/exe)"
+		return "实时进程、进程树与可执行路径 (/proc/*/exe)"
 	case "VIRT":
-		return "📦 小鸡/容器/虚拟机实锤清单（含子命名空间内核直读）"
+		return "容器/虚拟化实例与子命名空间进程"
 	case "NET":
-		return "🌐 网卡 IP、监听端口、外连与 NAT 转发全表"
+		return "网卡地址、监听端口、活动连接与 NAT 规则"
 	case "PERSIST":
-		return "🔐 运行中服务、定时任务与 SSH 登录记录"
+		return "运行中服务、计划任务与登录记录"
 	default:
 		return key
 	}
@@ -374,7 +374,7 @@ func translateDeepForensicsLine(line string) string {
 	case "@@HDR:PROC_EXE@@":
 		return "[真实可执行文件路径 /proc/*/exe]"
 	case "@@HDR:NS_GUESTS@@":
-		return "[子命名空间客机直读（不可伪造）]"
+		return "[子 PID 命名空间进程]"
 	case "@@NS_NONE@@":
 		return "（未发现独立子 PID 命名空间）"
 	case "@@HDR:GUEST_DIRS@@":
@@ -406,7 +406,7 @@ func translateDeepForensicsLine(line string) string {
 	if strings.HasPrefix(line, "@@NS_BOX@@|") {
 		parts := strings.SplitN(strings.TrimPrefix(line, "@@NS_BOX@@|"), "|", 3)
 		if len(parts) == 3 {
-			return fmt.Sprintf("小鸡/容器 #%s | 命名空间=%s | 进程数=%s", parts[0], parts[1], parts[2])
+			return fmt.Sprintf("容器 #%s | %s | 进程数 %s", parts[0], parts[1], parts[2])
 		}
 	}
 	if strings.HasPrefix(line, "@@DIR@@|") {
